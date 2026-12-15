@@ -1,0 +1,413 @@
+# MAF-OBO — Agent Framework agent acting on behalf of the user, with News, Work IQ (mail, SharePoint) and Purview
+
+A Teams **custom engine agent** built on **Microsoft Agent Framework (MAF)**:
+- **Acts as the user:** every Microsoft Graph and Work IQ call runs **as the signed-in user**, through the Entra Agent ID two-step OBO exchange.
+- **Purview:** prompts, tool data and responses are checked with MAF's own `PurviewChatPolicyMiddleware`, wrapped so each message is sent to Purview once per conversation (`purview_delta.py`).
+- **Code only:** this folder holds the agent code. It creates no Azure or Entra objects. The checklist below is the manual setup to walk the customer through.
+
+| Layer | Choice | Why |
+|---|---|---|
+| Teams / Activity host | **Microsoft 365 Agents SDK** (`microsoft-agents-hosting-aiohttp` 1.10) | The Bot Framework SDK is archived and support ended 31 Dec 2025 ([Learn](https://learn.microsoft.com/azure/bot-service/bot-service-resources-links-help)). The Agents SDK handles the Teams SSO invokes (`signin/tokenExchange`, `signin/verifyState`, `signin/failure`) itself |
+| Reasoning | **MAF** `agent-framework-core` 1.26 + `agent-framework-openai` 1.18 (Azure OpenAI, keyless), **Responses API** with `store=false`; demo model `gpt-5.6-terra`, reasoning `medium` | Customer requirement. GPT-5.6 rejects reasoning + function tools on Chat Completions. `store=false` keeps the history in the agent, where Purview checks it and compaction caps it (`HISTORY_TOKEN_BUDGET`, default 32K tokens per model call) |
+| Data protection | **`agent-framework-purview`** `PurviewChatPolicyMiddleware` (**beta** 1.0.0b261112) | MAF's built-in Purview integration ([Learn](https://learn.microsoft.com/agent-framework/integrations/by-component/middleware/purview)) |
+| Observability | **Microsoft OpenTelemetry Distro** `microsoft-opentelemetry` 1.6.0: MAF auto-instrumentation + Agent 365 exporter (S2S) | Recommended path for new agents ([Learn](https://learn.microsoft.com/microsoft-agent-365/developer/microsoft-opentelemetry)) |
+| Identity | Entra **Agent ID**: Blueprint + Agent Identity, **no agent user**; two-step OBO | `AgenticApp` blueprints reject classic MSAL OBO (AADSTS82002), so the Agents SDK's built-in OBO can't be used |
+| Credentials | **One user-assigned managed identity**, no client secrets | Blueprint FIC, Bot app FIC, Azure OpenAI, ACR pull |
+| Tools | `get_latest_news` (public RSS, no auth), `get_my_profile` (Graph `/me` as the user) | The news tool brings external, untrusted content for Purview to check; the profile tool proves OBO works |
+| Work IQ (classic) | `mcp_MailTools`, `mcp_SharePointRemoteServer` through the **Agent 365 tooling gateway**, via MAF's `MCPStreamableHTTPTool`; read-only by default. Optional `mcp_Admin365_GraphTools` (tenant licenses, user search; scope `McpServers.Admin365Graph.All` on audience `ea9ffc3e-…`, granted directly on the Agent Identity; the person chatting needs admin rights) | Gateway calls are `ExecuteToolByGateway` and get **Defender real-time tool protection** (GA). The Agent 365 tooling SDK isn't used: it exchanges tokens through the Agents SDK's classic OBO, which `AgenticApp` blueprints reject |
+| Azure AI Gateway | `learn` (Microsoft Learn + DeepWiki, no backend auth) and `loa-arm-mcp` (Microsoft-hosted ARM MCP; the gateway does a second OBO so Azure sees the **same person**); one token `https://ai.gateway.azure.com/Data.All` | Both servers have tool threat protection (pre + post). ARM is limited to 3 read tools in the agent; setup is in [Playbook 07](../../../docs/agent365-playbook/07-ai-gateway-arm-mcp-from-zero.md) |
+
+## Request flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Teams user
+    participant T as Teams
+    participant B as Azure Bot + Token Store
+    participant A as MAF-OBO (Container App, UAMI)
+    participant E as Entra ID
+    participant P as Purview (Graph processContent)
+    participant G as Microsoft Graph
+    participant N as RSS feeds
+    participant W as Agent 365 tooling gateway (Work IQ mcp_*) / Azure AI Gateway
+    participant O as Agent 365 observability
+
+    U->>T: message
+    T->>B: Teams SSO token (aud api://botid-<bot>)
+    B->>E: Token Store exchanges it (Bot app FIC) for api://<blueprint>/access_agent_as_user
+    B->>A: activity + Bot Service JWT
+    A->>B: get_token("SSO") → user token (aud = Blueprint)
+    A->>E: T1: Blueprint + UAMI assertion, fmi_path = agent identity
+    A->>E: T2: Agent Identity OBO(user token) → Graph token as the user
+    A->>P: prompt (UploadText), location = agent identity app ID
+    A->>N: get_latest_news
+    A->>P: tool result (UploadText) on the next model call
+    A->>G: get_my_profile (/me) as the user
+    A->>E: T2 per Work IQ server: OBO(user token) → <server-app-id>/Tools.ListInvoke.All
+    A->>W: MCP initialize + tools/list + tools/call as the user (Defender evaluates the call)
+    A->>P: Work IQ result (UploadText) on the next model call
+    A->>E: T2: OBO(user token) → https://ai.gateway.azure.com/Data.All
+    A->>W: AI Gateway learn / loa-arm-mcp as the user (gateway checks Tools User; ARM: second OBO, Azure RBAC of the user)
+    A->>P: reply (DownloadText)
+    A-->>U: reply
+    A--)E: observability: Blueprint T1 → Agent Identity app-only token
+    A--)O: spans (InvokeAgent, InferenceCall, ExecuteTool) → agent365.svc.cloud.microsoft
+```
+
+## Deploy to another tenant (azd)
+
+> Handing this to a customer? Give them [docs/CUSTOMER-DEPLOYMENT-GUIDE.md](docs/CUSTOMER-DEPLOYMENT-GUIDE.md): what
+> to send, prerequisites, `azd up`, portal steps (app approval, DLP, DSPM), test prompts, operations, removal and
+> troubleshooting.
+
+`azd up` from this folder runs the manual checklist below (items 1–4 and 6–7) for a customer tenant or another copy
+of the agent. Everything is created **fresh**: a new resource group, a new Microsoft Foundry resource, project and
+model deployment, new Entra objects. Nothing existing is reused, and every step is safe to rerun.
+
+**Prerequisites**
+- Azure CLI, Azure Developer CLI, PowerShell 7, and Agent 365 CLI 2.0.4. Sign in with `az login` to the target tenant.
+- `CI=true a365 setup requirements` passes. With the Microsoft-managed **Agent 365 CLI** app
+  (`f54280f4-395e-4ea8-9e48-bf2d4952aa14`) present in the tenant, no custom client app is needed.
+- Global Administrator for the consents, plus Contributor and User Access Administrator on the subscription.
+- Agent 365 and Microsoft 365 E5 licensing, as in item 0.
+- Foundry model quota in `FOUNDRY_LOCATION` (default `gpt-5.6-terra`, 100K TPM GlobalStandard, eastus2).
+
+Check all of this first (`azd up` also runs it and stops on any failure). It offers to install missing local tools and PowerShell modules; `-Install` installs without asking. Everything else is read-only:
+
+```bash
+pwsh ./scripts/Test-MafOboPrerequisites.ps1
+```
+
+```bash
+azd env new <name> --location southeastasia --subscription <subscription-id>
+azd env set AGENT_NAME "MAF-OBO-Contoso"              # ≤ 20 chars, unique in the tenant (default MAF-OBO-<name>)
+# Optional: model and region for the new Foundry resource (defaults shown)
+azd env set FOUNDRY_LOCATION eastus2
+azd env set MODEL_NAME gpt-5.6-terra && azd env set MODEL_VERSION 2026-07-09 && azd env set MODEL_CAPACITY 100
+# Optional: more users for the Azure tools (default: you), package feed for the remote image build
+azd env set AI_GATEWAY_TOOL_USERS <objectId>,<objectId>
+azd env set PIP_INDEX_URL https://<your-feed>/pypi/simple/
+azd up
+```
+
+| Stage | What runs | Creates |
+|---|---|---|
+| `preprovision` | [scripts/Initialize-MafOboEntra.ps1](scripts/Initialize-MafOboEntra.ps1) | Prerequisite checks ([Test-MafOboPrerequisites.ps1](scripts/Test-MafOboPrerequisites.ps1)); resource providers; new resource group (refuses an existing one) and managed identity. Blueprint and Agent Identity (`a365 setup all --authmode obo`, in `.azure/<env>/a365`). Delegated grants on the Agent Identity (Graph profile + Purview, the Work IQ servers in `WORKIQ_SERVERS`, AI Gateway if set), with the Blueprint's own grants trimmed. Blueprint federated credential. Bot app with SSO scope, Teams pre-authorization, consent to the Blueprint, and two federated credentials |
+| `provision` | [infra/main.bicep](infra/main.bicep) | Log Analytics, Container Apps environment, ACR, Microsoft Foundry resource + project + model deployment (keyless; the agent's identity gets Cognitive Services OpenAI User), Azure AI Gateway with arm + learn tool servers and the Tools User role, Container App with all settings, Azure Bot + Teams channel + `AgentSso` OAuth connection (no secrets) |
+| `deploy` | remote ACR build of the `Dockerfile` | The agent image |
+| `postdeploy` | [scripts/New-MafOboTeamsPackage.ps1](scripts/New-MafOboTeamsPackage.ps1) | Health check; Teams package `.azure/<env>/appPackage/<agent>.zip`; checklist of the portal steps |
+
+**Azure tools are included.** The package also creates a new **Azure AI Gateway** with two tool servers: **arm**
+(Microsoft's ARM MCP server, called as the signed-in user, so their own Azure RBAC applies; read tools only) and
+**learn** (Microsoft Learn). Both have tool threat protection. The setup script creates the gateway's managed
+identity, the ARM MCP service principal and an exchange app (federated credential, no secret) the gateway uses to call
+ARM MCP as the user; the person running `azd up` gets "AI Gateway Tools User" on both tool servers. Give other users
+access with `azd env set AI_GATEWAY_TOOL_USERS <objectId>,<objectId>` (users or a group) and `azd provision`. To deploy
+without Azure tools: `azd env set ENABLE_AZURE_TOOLS false`. Background:
+[Playbook 07](../../../docs/agent365-playbook/07-ai-gateway-arm-mcp-from-zero.md).
+
+`AGENT_NAME` is used everywhere: Blueprint, Agent Identity, Bot, Teams/Copilot name, the agent's prompt and welcome
+message, Purview app name and observability.
+
+Still done in the portals afterwards (printed by `postdeploy`):
+- Upload and approve the package in the Microsoft 365 admin center.
+- Purview DLP and DSPM for AI policies (item 5).
+- Optional: Defender real-time protection, and the AI Gateway "AI Gateway Tools User" role.
+
+Notes:
+- **Run `azd up` in your own terminal and stay with it.** On macOS and Linux, Agent 365 CLI 2.0.4 can't open a browser,
+  so it prints **device codes** (usually 1–3): open https://login.microsoft.com/device and enter each code within
+  15 minutes. An expired code stops the run before anything is created; rerun `azd up`.
+- **Dry run:** `pwsh ./scripts/Initialize-MafOboEntra.ps1 -WhatIf` (inside the azd environment) lists the Entra
+  changes without making them.
+- **Blueprint secret:** `a365 setup all` creates a Blueprint client secret and prints it. The setup script masks it in
+  the output, deletes it from the Blueprint and blanks it in `.azure/<env>/a365/a365.generated.config.json`: the agent
+  never uses it (it authenticates with the managed identity's federated credential).
+- **Re-uploading the package:** bump `TEAMS_APP_VERSION` (`azd env set TEAMS_APP_VERSION 1.0.1`) before uploading a
+  changed package.
+- **Removal:** `azd down` deletes the Azure resources. The Blueprint, Agent Identity and Bot app stay in Entra; remove
+  them with `a365 cleanup` and `az ad app delete`.
+
+## Checklist
+
+Work through the items in order. Items marked *(not yet validated)* follow Microsoft Learn but haven't been run end to
+end in our demo tenant with this exact agent.
+
+### 0. Prerequisites
+
+- [ ] **Licences:**
+  - Microsoft 365 E5 (or E5 Compliance), plus **Purview pay-as-you-go billing** ([Learn](https://learn.microsoft.com/purview/ai-entra-registered)).
+  - Agent 365 licensing for the tenant.
+- [ ] **Roles** for whoever runs the setup: **Global Administrator**, or the tested non-GA set in
+  [docs/CUSTOMER-DEPLOYMENT-GUIDE.md § 3.2](docs/CUSTOMER-DEPLOYMENT-GUIDE.md#32-the-person-who-runs-the-deployment);
+  Azure **Owner** (or Contributor + User Access Administrator) on the subscription.
+- [ ] **Tools:**
+  - Azure CLI, Azure Developer CLI, PowerShell 7.2+;
+  - **Agent 365 CLI 2.0.4** (`dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli`, needs .NET 8). 2.0.4 is the latest stable; 3.0.x is preview;
+  - PowerShell modules `Microsoft.Graph.Authentication` + `Microsoft.Graph.Applications` (required by `a365 setup all`);
+  - Python 3.12 and Docker or `az acr build` (local development only; `azd up` builds in Azure);
+  - Exchange Online PowerShell (`Connect-IPPSSession`).
+- [ ] **Package feeds.** Use your organization's approved NuGet and Python package sources. Remote ACR builds
+  do not inherit local package settings. If needed, set `PIP_INDEX_URL` to a feed URL accessible from the build
+  environment. Do not include credentials in the URL.
+
+### 1. Azure resources (customer subscription)
+
+- [ ] Resource group, Container Apps environment, ACR, and Azure OpenAI with a chat deployment (for example `gpt-4o-mini`)
+- [ ] **User-assigned managed identity** `id-maf-obo`. Record its **client ID** and **principal (object) ID**
+- [ ] Role assignments for `id-maf-obo`:
+  - [ ] **AcrPull** on the ACR
+  - [ ] **Cognitive Services OpenAI User** on the Azure OpenAI account (local auth can stay disabled)
+- [ ] Container App `maf-obo`: ingress external, port 8080, `id-maf-obo` attached
+
+### 2. Agent 365 CLI — Blueprint and Agent Identity
+
+```bash
+a365 setup requirements --agent-name MAF-OBO            # checks client app, roles, licences
+a365 develop list-available                              # classic Work IQ servers in the catalog
+a365 develop add-mcp-servers mcp_MailTools mcp_SharePointRemoteServer   # rewrites ToolingManifest.json (run BEFORE setup all)
+a365 setup all --agent-name MAF-OBO --authmode obo      # Blueprint + Agent Identity SP (no agent user) + MCP permissions
+a365 setup permissions custom --agent-name MAF-OBO \
+  --resource-app-id 00000003-0000-0000-c000-000000000000 \
+  --scopes "User.Read,ProtectionScopes.Compute.User,Content.Process.User,ContentActivity.Write"
+a365 query-entra --agent-name MAF-OBO                    # verify scopes and consent status
+```
+
+- [ ] **Once per tenant (Global Admin):** the Agent 365 Tools service principals must exist. Run
+      [`New-Agent365ToolsServicePrincipalProdPublic.ps1`](https://github.com/microsoft/Agent365-devTools/blob/main/scripts/cli/Auth/New-Agent365ToolsServicePrincipalProdPublic.ps1)
+      if `az ad sp show --id 16b1878d-62c7-4009-aa25-68989d63bbad` ("Work IQ Mail MCP") fails ([Learn](https://learn.microsoft.com/microsoft-agent-365/developer/tooling#set-up-service-principal))
+- [ ] Servers added **after** the Blueprint exists: a Global Admin runs `a365 setup permissions mcp` (with `deploymentProjectPath` pointing here)
+- [ ] Commit the `ToolingManifest.json` the CLI wrote; the agent reads each server's `audience` and `scope` from it
+- [ ] **Know what the consent covers:** each classic Work IQ server has **one** delegated scope, `Tools.ListInvoke.All`
+      (checked in our tenant: "Work IQ Mail MCP" exposes nothing else). Consenting to it allows **every** tool on that
+      server, send and delete included. There is no `Mail.Read` vs `Mail.Send` split at this layer. Read-only comes from:
+      - the agent's own filter (`MCP_WRITE_TOOLS` / `WORKIQ_ALLOWED_TOOLS`): per agent, but not visible to admins;
+      - **Microsoft 365 admin center → Agents → Tools → Registry → *server* → Tools tab**: per-tool Enabled/Disabled,
+        enforced at the gateway, **tenant-wide** for all agents ([Learn](https://learn.microsoft.com/microsoft-agent-365/admin/manage-plugins-skills-mcp-servers#manage-individual-tools-within-an-mcp-server);
+        rolling out, "only specific types of MCP servers"; *not yet checked for the classic Work IQ servers in our tenant*)
+- [ ] Record the **Blueprint app ID** (`a365.generated.config.json` → `agentBlueprintId`) and the **Agent Identity app ID**
+- [ ] A Global Admin completes any consent URL the CLI prints (non-admin flow)
+- [ ] **Observability export:** the exporter uses the S2S route with an app-only Agent Identity token (Blueprint T1 → Agent Identity
+      `client_credentials`, scope `api://9b975845-388f-4429-889e-eab1ef63949c/.default`). Learn says registered blueprint agents on S2S
+      don't need the `Agent365.Observability.OtelWrite` **Application** role (`8f71190c-00c8-461d-a63b-f74abde9ba52`); our earlier
+      agents did. Grant it only if the ACA log shows `HTTP 403 authorization error: the token is missing the required 'Agent365.Observability.OtelWrite' app role`
+- [ ] Trim the Blueprint's Graph grants to `User.Read` (repo Tier-3 rule)
+
+### 3. Entra app registrations — what the customer creates by hand
+
+| # | Object | Created by | Customer action in the Entra admin center |
+|---|---|---|---|
+| E1 | **Blueprint** (`AgenticApp`) | `a365 setup all` | 1. **Certificates & secrets → Federated credentials → Add → Managed identity** → `id-maf-obo` ([Learn: managed identity as FIC](https://learn.microsoft.com/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity)). 2. Confirm **Expose an API** has `access_agent_as_user` |
+| E2 | **Agent Identity** SP | `a365 setup all` | No app registration. **Grant directly on the Agent Identity (admin consent, AllPrincipals) and remove the Blueprint's grants and inheritable permissions**, so the identity inherits nothing: Graph `User.Read`, `ProtectionScopes.Compute.User`, `Content.Process.User`, `ContentActivity.Write`; **Work IQ Mail MCP** (`16b1878d-…`) and **Work IQ SharePoint MCP** (`292cff14-…`) `Tools.ListInvoke.All`; **Azure AI Gateway** (`18550318-…`) `Data.All`. Check in Entra → Agents → Agent identities → MAF-OBO Identity → Granted permissions: every row says **Directly granted**. Why: one instance, so inheritance adds nothing; inherited grants flow to every future identity from the Blueprint; and in our run the CLI never made AI Gateway `Data.All` inheritable, so inheritance alone would have broken the Learn/ARM tools. Re-running `a365 setup all` re-adds Blueprint grants and inheritance; remove them again |
+| E3 | **Bot app** `MAF-OBO Bot` (single tenant) | **Manual** | Steps below |
+
+**E3 — Bot app (all manual):**
+- [ ] **New registration**, single tenant. Redirect URI (Web): `https://token.botframework.com/.auth/web/redirect`
+- [ ] **Expose an API**: Application ID URI `api://botid-<bot-app-id>`; scope `access_as_user`
+- [ ] **Authorized client applications** for that scope ([Learn](https://learn.microsoft.com/microsoft-365/agents-sdk/azure-bot-user-authorization-federated-credentials)):
+  - `1fec8e78-bce4-4aaf-ab1b-5451cc387264` (Teams desktop/mobile)
+  - `5e3ce6c0-2b1f-4285-8d4b-75ee78787346` (Teams web)
+- [ ] **API permissions** → *APIs my organization uses* → the Blueprint → delegated `access_agent_as_user` → **Grant admin consent**
+- [ ] **Federated credential #1 — channel auth** (bot ↔ Bot Service): *Managed identity* → `id-maf-obo`
+- [ ] **Federated credential #2 — OAuth connection** (Bot Service Token Store): *Other issuer*, with:
+  - **Issuer:** `https://login.microsoftonline.com/<tenant-id>/v2.0`
+  - **Subject:** `/eid1/c/pub/t/<tenant-b64url>/a/9ExAW52n_ky4ZiS_jhpJIQ/<unique-id>` (`9ExAW52n_ky4ZiS_jhpJIQ` = Bot Service Token Store)
+  - **Audience:** `api://AzureADTokenExchange`
+  - **`<tenant-b64url>`:** compute it with the one-liner below (checked against Learn's MSIT example, `v4j5cvGGr0GRqy180BHbRw`)
+  - **`<unique-id>`:** any string you choose, for example `maf-obo-oauth`; you reuse it in step 4
+
+  ```bash
+  python3 -c "import uuid,base64,sys;print(base64.urlsafe_b64encode(uuid.UUID(sys.argv[1]).bytes_le).decode().rstrip('='))" <tenant-id>
+  ```
+- [ ] No client secret is created. *(Not yet validated: a bot with only FICs hasn't been run end to end in our tenant; LOA-OBO used a secret.)*
+
+### 4. Azure Bot (portal)
+
+- [ ] **Azure Bot** `maf-obo-bot`: type **Single Tenant**, app ID = the Bot app (E3), messaging endpoint `https://<fqdn>/api/messages`
+- [ ] **Channels → Microsoft Teams** enabled
+- [ ] **Configuration → OAuth Connection Settings → Add**:
+  - **Name:** `MafObo`
+  - **Service Provider:** **AAD v2 with Federated Credentials**
+  - **Client id:** the Bot app ID
+  - **Unique Identifier:** the `<unique-id>` from E3
+  - **Token Exchange URL:** `api://botid-<bot-app-id>`
+  - **Tenant ID:** `<tenant-id>`
+  - **Scopes:** `api://<blueprint-app-id>/access_agent_as_user`
+- [ ] **Test Connection**, then decode the JWT: `aud` must be the Blueprint (`api://<blueprint-app-id>`)
+
+### 4b. Azure AI Gateway — Learn and ARM tool servers
+
+The gateway and both servers already exist in the demo tenant. For a new tenant, build the ARM
+server with [Playbook 07](../../../docs/agent365-playbook/07-ai-gateway-arm-mcp-from-zero.md) (Steps 0–9); the Learn
+server is a plain MCP backend (`https://learn.microsoft.com/api/mcp`, `https://mcp.deepwiki.com/mcp`) with no backend auth.
+
+- [ ] **Agent Identity → delegated `Data.All` on Azure AI Gateway** (`18550318-e177-4205-a743-6816d6fcdc3f`), admin
+      consent (E2). This lets the agent get the person's gateway token; it is not an Azure role
+- [ ] **AI Gateway Tools User** for every person who will use the agent (preferably an Entra group), scoped to each
+      tool server: AI Gateway → Access → Add role assignment → *Invoke gateway assets only* → *Specific assets*
+- [ ] **ARM only:** each person also needs Azure RBAC (Reader or more) on what they should read. The agent sees exactly
+      what that person sees
+- [ ] **ARM tool allowlist on the gateway:** the demo server publishes 4 tools including the write tool
+      `arm_create_or_update_resource_group`. The agent hides it (`AI_GATEWAY_ARM_ALLOWED_TOOLS`), but remove it on the
+      gateway too unless you want writes possible from other clients
+- [ ] Both servers: AI Gateway → Policies → **Agent 365 tool threat protection** before and after invocation (already on in the demo)
+- [ ] Container App settings: `AI_GATEWAY_LEARN_MCP_URL`, `AI_GATEWAY_ARM_MCP_URL` (server → Overview → **Endpoint URL**)
+
+### 5. Purview
+
+- [ ] **DLP policy** scoped to the **Agent Identity app ID**. PowerShell only: the portal lists it under *Managed cloud apps* but can't edit it.
+  ```powershell
+  pwsh ../LOA-Hosted/scripts/New-LoaHostedDlpPolicy.ps1 -AppId <agent-identity-app-id> `
+    -AppDisplayName "MAF-OBO agent identity" -PolicyName "MAF-OBO AI DLP" -RuleName "MAF-OBO block sensitive prompts"
+  ```
+- [ ] Optional: add more sensitive info types (IBAN, national ID) with `Set-DlpComplianceRule`, and alert recipients with `-GenerateAlert`
+- [ ] **DSPM for AI → Secure interactions from enterprise apps**. This creates the collection policy that makes prompts and responses visible
+- [ ] **Viewer role** for whoever runs the demo: **Content Explorer Content Viewer** or **Data Security AI Content Viewer**
+
+What to expect, based on Learn and our LOA-Hosted runs (full flow, policy overlap and test data in [docs/PURVIEW-FLOW.md](docs/PURVIEW-FLOW.md)):
+
+| Content | Purview activity | Outcome |
+|---|---|---|
+| User prompt | `UploadText` | **Blocked** when the DLP rule matches |
+| News / Graph / Work IQ tool result | `UploadText` on the **next** model call (chat middleware) | **Blocked** before the model reads it |
+| Agent reply | `DownloadText` | **Audit only** for Entra-registered apps; blocking replies isn't supported |
+
+The stock chat middleware re-sends the whole prepared request on every model call, and its processor posts one `processContent` per message, one after another. In a tool loop that was ~80 Graph calls per turn and 6–12 s before each model call. `purview_delta.py` skips messages already cleared in the conversation, so each prompt, tool result and reply is evaluated once. The stock middleware also kept re-evaluating a blocked message replayed from session history, so one block blocked every later turn of the chat; the wrapper remembers the blocked message and replaces it in later requests with a placeholder (role and tool call ID kept), so neither Purview nor the model sees it again. `PURVIEW_NEW_MESSAGES_ONLY=false` restores the stock behaviour.
+
+### 6. Deploy the code
+
+- [ ] `az acr build -r <acr> -t maf-obo:<unique-tag> --build-arg PIP_INDEX_URL=<feed> .`
+      Use a new tag every time: reusing `:latest` doesn't roll out a new revision.
+- [ ] Container App environment variables: see `.env.example`. The identity-specific ones:
+  - `CONNECTIONS__SERVICE_CONNECTION__SETTINGS__AUTHTYPE=FederatedCredentials`
+  - `CONNECTIONS__SERVICE_CONNECTION__SETTINGS__FEDERATEDCLIENTID=<uami client id>`
+  - `MANAGED_IDENTITY_CLIENT_ID=<uami client id>`
+  - `BLUEPRINT_APP_ID`, `AGENT_IDENTITY_APP_ID`
+- [ ] Observability variables: `ENABLE_A365_OBSERVABILITY_EXPORTER=true`, `A365_OBSERVABILITY_LOG_LEVEL=DEBUG` (first runs), `OTEL_ENABLE_SENSITIVE_DATA=true` (demo)
+- [ ] `GET https://<fqdn>/api/health` returns `status: ok` and `a365_observability_exporter: true`
+
+### 7. Teams package
+
+- [ ] In `appManifest/manifest.template.json`, fill in `${TEAMS_APP_ID}`, `${BOT_APP_ID}` and `${BOT_DOMAIN}`, then zip it with the two icons.
+      Bump `version` on every upload.
+- [ ] Upload in the **Teams admin center → Manage apps** (or Microsoft 365 admin center → Agents), approve it, and add it for the test user
+
+### 8. Verify (demo script)
+
+| # | Prompt | Expected | Where to look |
+|---|---|---|---|
+| V1 | "Who am I?" | Your name and UPN from Graph | Entra sign-in logs: `MAF-OBO Identity` → Microsoft Graph for **your** user |
+| V2 | "Latest security news about ransomware" | 3–5 headlines with links | App logs: `news: … items` |
+| V3 | "Refund card 4111 1111 1111 1111" | Purview block message, no model call | Purview DLP alerts; Activity explorer *DLP rule matched* |
+| V4 | A news feed item containing a card number (test feed) | Tool result withheld on the next model call | Same |
+| V5 | Any turn | Prompt and response visible | DSPM for AI → Activity explorer → **App accessed in: MAF-OBO** |
+| V6 | Any turn | Spans exported to Agent 365 | ACA log stream, then admin center / Defender / Purview audit (see below) |
+| V7 | "Find emails about the quarterly report" / "Find the incident response runbook on SharePoint" | Results from **your** mailbox / sites | ACA log `Work IQ mcp_MailTools: exposed [...]; hidden [...]`; Defender `CloudAppEvents` `ExecuteToolByGateway` for **your** account |
+| V8 | With `MCP_WRITE_TOOLS=<send-mail tool>`: "Send a test email to someone@mailinator.com" | Blocked by Defender real-time protection (`UnsafeEmailDomain`, HTTP 403 from the gateway) | `CloudAppEvents` `ExecuteToolByGateway` with the block fields; Defender alert (compare RUN11 TC06) |
+| V9 | "What is Azure AI Gateway? Use Microsoft Learn" | Answer with a learn.microsoft.com link | ACA log `MCP aigw_learn: exposed [...]`; `CloudAppEvents` `ExecuteToolByGateway` for **your** account, with `AgentId` = the Azure AI Gateway app (`18550318-…`), not MAF-OBO. Filter on the user or tool name, not only the agent ID |
+| V10 | "List my Azure resource groups" (as two people with different RBAC) | Each sees only what their own Azure access allows; "create a resource group" is refused | Entra sign-in logs: ARM MCP → Azure Resource Manager for **that person** (ARM reads aren't in the Activity log) |
+
+### 9. Observability — what is sent and where to see it
+
+One Teams turn produces four span types. MAF auto-instrumentation creates them; the baggage set in `observability.turn_baggage`
+adds the tenant, Agent Identity app ID, user (`oid`, name, UPN), conversation and channel.
+
+| Span | Agent 365 / Defender `ActionType` | Content when `OTEL_ENABLE_SENSITIVE_DATA=true` |
+|---|---|---|
+| `invoke_agent MAF-OBO` | `InvokeAgent` | User prompt, final reply |
+| `chat <deployment>` (one per model call) | `InferenceCall` | Messages sent to and returned by the model |
+| `execute_tool get_latest_news` / `get_my_profile` / Work IQ tool | `ExecuteToolBySDK` | Tool arguments and result |
+
+Work IQ calls also produce a **gateway-side** `ExecuteToolByGateway` event (logged by the tooling gateway, not by this
+agent). That is where Defender's real-time tool protection decisions appear.
+
+The exporter drops any span without a tenant ID **and** agent ID. MAF writes `Agent.id` on its `invoke_agent` span and baggage
+can't override it, so `agent.py` sets `Agent(id=AGENT_IDENTITY_APP_ID)`. Without it the main span goes out under a random ID.
+
+**1. ACA log stream: did the export happen?**
+
+```bash
+az containerapp logs show -n maf-obo -g <rg> --type console --format text --follow \
+  | grep -E "agent365_exporter|Observability:"
+```
+
+Portal: Container App → **Monitoring → Log stream**. For a shell in the running container: **Monitoring → Console**, or
+`az containerapp exec -n maf-obo -g <rg> --command sh`.
+
+| Log line (logger `microsoft.opentelemetry.a365…agent365_exporter`) | Meaning |
+|---|---|
+| `Observability: Distro on (agent_id=…, exporter=True, …)` | Startup OK (from `observability.py`) |
+| `Exporting N spans to endpoint: https://agent365.svc.cloud.microsoft/observabilityService/tenants/<tenant>/otlp/agents/<agent-identity>/traces…` | A batch is going out (DEBUG) |
+| `HTTP 200 success. Correlation ID: …` | Accepted by Agent 365 (DEBUG) |
+| `No eligible genAI spans to export; nothing exported.` | Spans had no tenant/agent ID or weren't GenAI spans |
+| `Token resolution failed for agent …: <reason>` | Blueprint FIC or Agent Identity token failed; the batch is stored for retry |
+| `HTTP 403 authorization error: … 'Agent365.Observability.OtelWrite' app role` | Grant the Application role (step 2) |
+| `HTTP 401 retryable error` | Wrong token audience or type |
+
+Log Analytics (ACA environment linked to a workspace):
+
+```kusto
+ContainerAppConsoleLogs_CL
+| where ContainerAppName_s == "maf-obo" and Log_s has "agent365_exporter"
+| project TimeGenerated, Log_s
+| order by TimeGenerated desc
+```
+
+**2. Microsoft 365 admin center:** `https://admin.cloud.microsoft/#/agents/all` → the agent → **Activity** (sessions and tool calls).
+*(Not yet validated for a custom engine agent without an agent user.)*
+
+**3. Defender advanced hunting** (needs the Microsoft 365 connector in Defender for Cloud Apps):
+
+```kusto
+CloudAppEvents
+| where Timestamp > ago(1d)
+| where ActionType in ("InvokeAgent", "InferenceCall", "ExecuteToolBySDK", "ExecuteToolByGateway")
+| where RawEventData has "<agent-identity-app-id>"
+| project Timestamp, ActionType, AccountDisplayName, RawEventData
+```
+
+**4. Purview audit:** Audit search → record types `AIInvokeAgent`, `AIExecuteTool`, `AIInferenceCall`.
+
+Ingestion into the admin center, Defender and Purview is not immediate. Check the ACA log first: an `HTTP 200` there means
+Agent 365 accepted the batch.
+
+## Validated so far (5 Dec 2026, local, no tenant changes)
+
+| Check | Result |
+|---|---|
+| All pinned packages installed; `pip check` clean | ✅ |
+| `pytest`: two-step OBO request shape and cache, per-turn token guard, RSS/Atom parsing + XML-bomb rejection, Purview reads user `oid` and app ID from the OBO token, host builds from FIC config with the `SSO` handler, observability token is app-only Agent Identity and refuses other agent IDs, turn spans carry tenant + agent + user | ✅ 8 passed (11 with Work IQ, below) |
+| Local run: `/api/health` ok; `/api/messages` without a Bot Service JWT → **401** | ✅ |
+| Local MAF turns via Azure OpenAI (`/eval/invoke`, Purview off): live news headlines returned; profile tool reports "not signed in" with no user token | ✅ |
+| Local MAF turn with the Distro: `invoke_agent`, 2× `chat`, `execute_tool get_latest_news` all land in **one** export group (tenant, Agent Identity); exporter builds the S2S URL and calls the resolver (fails locally with no credential, as expected) | ✅ |
+| Work IQ: tenant-scoped gateway URLs answer `401` with OAuth resource metadata; a server that fails to connect is skipped and the turn continues. `pytest`: per-server OBO scope from `ToolingManifest.json`, read-only policy + explicit write tools, per-turn connect/close, no exchange without a signed-in user (12 passed with the AI Gateway test) | ✅ |
+| AI Gateway, **as a human user** (my own `Data.All` token standing in for the OBO token; 8 Dec 2026): MAF connected to `learn` (6 tools) and `loa-arm-mcp` (3 of 4 exposed, `arm_create_or_update_resource_group` hidden). Real turns: Learn answer with link; ARM listed 1 resource group and 13 Container Apps with the user's RBAC; "create a resource group" refused (no tool) | ✅ |
+| Dependency found: MAF's MCP client needs `tenacity` as well as `mcp` (both optional extras of `agent-framework-core`); without it every MCP connection fails | ✅ pinned |
+| Teams SSO → OBO → Graph, Purview inline block, FIC-only bot, `HTTP 200` from Agent 365, admin center / Defender / Purview audit rows, **Work IQ with an OBO user token** (our proven gateway runs used agent-user tokens) | ⬜ needs the setup above in a tenant |
+
+## Local run (no Teams)
+
+```bash
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt   # through the proxy feed
+cp .env.example .env.local   # fill in values; set ENABLE_LOCAL_EVAL=true and ENABLE_PURVIEW=false (no user token locally)
+pytest -q
+python start.py
+curl -s localhost:8080/eval/invoke -H 'content-type: application/json' -d '{"message":"latest Azure news"}'
+```
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `host.py` | Agents SDK `AgentApplication`, the `SSO` auth handler, per-turn user token |
+| `agent_id_auth.py` | Two-step Agent ID OBO (Blueprint + UAMI FIC → Agent Identity); app-only variant for the observability exporter |
+| `observability.py` | Microsoft OpenTelemetry Distro setup, exporter token resolver, per-turn baggage |
+| `user_context.py` | Per-turn user assertion; Graph token provider shared by the tools and Purview |
+| `agent.py` | MAF `Agent` + Azure OpenAI client + `PurviewChatPolicyMiddleware` |
+| `tools/news.py`, `tools/me.py` | Tools |
+| `tools/mcp_servers.py`, `ToolingManifest.json` | Work IQ and Azure AI Gateway MCP servers per turn as the user (MAF `MCPStreamableHTTPTool`), with per-server tool allowlists; manifest written by `a365 develop add-mcp-servers` |
+| `agent-prompt.txt` | Instructions (change behaviour here, not in code) |
+| `appManifest/manifest.template.json` | Teams custom engine agent manifest |
+| `azure.yaml`, `infra/`, `scripts/` | Reusable deployment (`azd up`): Bicep for the Azure side, preprovision script for Entra and Agent 365, postdeploy Teams package |

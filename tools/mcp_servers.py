@@ -1,0 +1,280 @@
+"""MCP tool servers called as the signed-in user: classic Work IQ and Azure AI Gateway.
+
+- **Work IQ** (``mcp_MailTools``, ``mcp_SharePointRemoteServer``, …) through the Agent 365 tooling gateway
+  (``agent365.svc.cloud.microsoft``). Each server has its own audience in ``ToolingManifest.json`` (written by
+  ``a365 develop add-mcp-servers``). Read-only by default via a verb policy on tool names.
+- **Azure AI Gateway** tool servers (``learn``, ``loa-arm-mcp``). One audience for all of them,
+  ``https://ai.gateway.azure.com/Data.All``; the gateway checks the person's *AI Gateway Tools User* role and, for ARM,
+  exchanges the token again so Azure sees the same person. Gateway tool names don't start with a verb
+  (``arm_execute_query``), so each gateway server has an explicit allowlist instead.
+
+Every token comes from the Agent ID two-step OBO for the human in the chat. The Agent 365 tooling SDK's own token
+exchange isn't used: it goes through the Agents SDK's classic OBO, which ``AgenticApp`` blueprints reject
+(AADSTS82002). With ``WORKIQ_DISCOVERY=gateway`` the SDK still discovers the servers, but its per-audience token
+exchange is routed to the Agent ID OBO through a duck-typed authorization object.
+Tools are built per turn: a bearer token belongs to one user, so a connection is never shared between users.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2
+from agent_framework import FunctionInvocationContext, MCPStreamableHTTPTool, function_middleware
+
+from agent_id_auth import obo_token
+from config import settings
+from user_context import current_user_assertion
+
+logger = logging.getLogger(__name__)
+
+MANIFEST = Path(__file__).resolve().parent.parent / "ToolingManifest.json"
+WORKIQ_GATEWAY = "https://agent365.svc.cloud.microsoft/agents"
+AI_GATEWAY_SCOPE = "https://ai.gateway.azure.com/Data.All"
+# Agent 365 tooling gateway (ATG) audience used by the SDK for server discovery.
+ATG_DISCOVERY_SCOPE = "ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/.default"
+ALL_TOOLS = "*"
+
+_READ_VERBS = frozenset({"get", "list", "find", "read", "search", "query", "browse"})
+_WRITE_WORDS = frozenset(
+    {
+        "accept", "add", "archive", "cancel", "copy", "create", "decline", "delete", "flag", "forward", "mark",
+        "move", "post", "reply", "replyall", "send", "set", "share", "update", "upload", "write",
+    }
+)
+_PREFIX = re.compile(r"^(?:mcp_[A-Za-z0-9]+_)?(?:graph_[A-Za-z0-9]+_)?")
+
+
+@dataclass(frozen=True)
+class McpServer:
+    name: str
+    url: str
+    scope: str
+    # None = read-only verb policy; ALL_TOOLS = everything the server advertises; otherwise exact tool names.
+    allowed: frozenset[str] | str | None = None
+    headers: dict[str, str] = field(default_factory=dict, hash=False, compare=False)
+    # Ask for JSON responses only (see json_only_accept).
+    json_only: bool = False
+
+
+def _split(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def workiq_servers() -> list[McpServer]:
+    """``WORKIQ_SERVERS`` from the manifest, with tenant-scoped gateway URLs and ``<audience>/<scope>``."""
+
+    if not settings.enable_workiq:
+        return []
+    explicit = _split(settings.workiq_allowed_tools)
+    entries = json.loads(MANIFEST.read_text(encoding="utf-8")).get("mcpServers", [])
+    by_name = {entry.get("mcpServerName"): entry for entry in entries}
+    servers: list[McpServer] = []
+    for name in _split(settings.workiq_servers):
+        entry = by_name.get(name)
+        if not entry or not entry.get("audience"):
+            logger.warning("Work IQ: %s isn't in ToolingManifest.json; run `a365 develop add-mcp-servers %s`", name, name)
+            continue
+        servers.append(
+            McpServer(
+                name=name,
+                url=f"{WORKIQ_GATEWAY}/tenants/{settings.tenant_id}/servers/{name}",
+                scope=f"{entry['audience'].rstrip('/')}/{entry.get('scope') or '.default'}",
+                allowed=frozenset(explicit) if explicit else None,
+            )
+        )
+    return servers
+
+
+class AgentIdOboAuthorization:
+    """Stands in for the Agents SDK ``Authorization`` the tooling SDK expects; only ``exchange_token`` is used."""
+
+    def __init__(self, user_assertion: str) -> None:
+        self._user_assertion = user_assertion
+
+    async def exchange_token(self, _turn_context: Any, scopes: list[str], _handler: str | None = None) -> SimpleNamespace:
+        return SimpleNamespace(token=await obo_token(self._user_assertion, scopes[0]))
+
+
+async def gateway_workiq_servers(user_assertion: str, turn_context: Any) -> list[McpServer]:
+    """``WORKIQ_SERVERS`` as discovered by the Agent 365 tooling SDK (gateway URLs, per-audience scopes)."""
+
+    from microsoft_agents_a365.runtime.utility import Utility
+    from microsoft_agents_a365.tooling import McpToolServerConfigurationService
+    from microsoft_agents_a365.tooling.models import ToolOptions
+    from microsoft_agents_a365.tooling.utils.utility import is_development_environment, resolve_token_scope_for_server
+
+    if is_development_environment():
+        raise RuntimeError("the tooling SDK is in development mode; set PYTHON_ENVIRONMENT=Production")
+    configs = await McpToolServerConfigurationService(logger=logger).list_tool_servers(
+        agentic_app_id=settings.agent_identity_app_id,
+        auth_token=await obo_token(user_assertion, ATG_DISCOVERY_SCOPE),
+        options=ToolOptions(orchestrator_name="AgentFramework"),
+        authorization=AgentIdOboAuthorization(user_assertion),
+        auth_handler_name="agent-id-obo",
+        turn_context=turn_context,
+    )
+    wanted = _split(settings.workiq_servers)
+    explicit = _split(settings.workiq_allowed_tools)
+    user_agent = {"User-Agent": Utility.get_user_agent_header("AgentFramework")}
+    servers = []
+    for config in configs:
+        name = config.mcp_server_name or config.mcp_server_unique_name
+        if name in wanted and config.url:
+            servers.append(
+                McpServer(
+                    name=name,
+                    url=config.url,
+                    scope=resolve_token_scope_for_server(config),
+                    allowed=frozenset(explicit) if explicit else None,
+                    headers=user_agent,
+                )
+            )
+    return servers
+
+
+async def workiq_servers_for_turn(user_assertion: str, turn_context: Any = None) -> list[McpServer]:
+    if settings.enable_workiq and settings.workiq_discovery == "gateway" and turn_context is not None:
+        try:
+            servers = await gateway_workiq_servers(user_assertion, turn_context)
+            logger.info("Work IQ: gateway discovery returned %s", [(s.name, s.url) for s in servers])
+            return servers
+        except Exception as exc:  # noqa: BLE001 - discovery is an experiment; the manifest still works
+            logger.warning("Work IQ: gateway discovery failed, using ToolingManifest.json: %s", exc)
+    return workiq_servers()
+
+
+def _allowlist(value: str) -> frozenset[str] | str:
+    return ALL_TOOLS if value.strip() == ALL_TOOLS else frozenset(_split(value))
+
+
+def ai_gateway_servers() -> list[McpServer]:
+    """Azure AI Gateway tool servers that have an endpoint URL configured."""
+
+    configured = [
+        ("aigw_learn", settings.ai_gateway_learn_mcp_url, settings.ai_gateway_learn_allowed_tools),
+        ("aigw_arm", settings.ai_gateway_arm_mcp_url, settings.ai_gateway_arm_allowed_tools),
+    ]
+    return [
+        McpServer(
+            name=name, url=url, scope=AI_GATEWAY_SCOPE, allowed=_allowlist(allowed), json_only=settings.ai_gateway_json_only
+        )
+        for name, url, allowed in configured
+        if url
+    ]
+
+
+def _words(tool_name: str) -> list[str]:
+    operation = _PREFIX.sub("", tool_name) or tool_name
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", operation)
+    return [word for word in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if word]
+
+
+def is_read_only(tool_name: str) -> bool:
+    words = _words(tool_name)
+    return bool(words) and words[0] in _READ_VERBS and not _WRITE_WORDS.intersection(words)
+
+
+def select_tools(server: McpServer, advertised: Iterable[str]) -> list[str]:
+    """The server's allowlist (or the read-only policy), plus any tools named in ``MCP_WRITE_TOOLS``."""
+
+    writes = set(_split(settings.mcp_write_tools))
+
+    def allowed(name: str) -> bool:
+        if server.allowed is None:
+            return is_read_only(name)
+        return server.allowed == ALL_TOOLS or name in server.allowed
+
+    return [name for name in advertised if name in writes or allowed(name)]
+
+
+@function_middleware
+async def arm_query_page_size(context: FunctionInvocationContext, call_next) -> None:
+    """Default ``options.$top`` on ``arm_execute_query``.
+
+    Without it Resource Graph returns 5 rows and a skipToken, and the model tends to report a partial list.
+    """
+
+    arguments = context.arguments
+    if context.function.name == "arm_execute_query" and isinstance(arguments, Mapping):
+        options = arguments.get("options") or {}
+        logger.info("arm_execute_query: options from model = %s", dict(options) if isinstance(options, Mapping) else options)
+        # $top also overrides the page size carried by a $skipToken, so continuation calls fetch the rest in one go.
+        if isinstance(options, Mapping) and not options.get("$top"):
+            context.arguments = {**arguments, "options": {**options, "$top": settings.arm_query_page_size}}
+            logger.info("arm_execute_query: options.$top defaulted to %d", settings.arm_query_page_size)
+    await call_next()
+
+
+async def json_only_accept(request: httpx2.Request) -> None:
+    """Send ``Accept: application/json`` on MCP POSTs.
+
+    The MCP client always sends ``application/json, text/event-stream``. When the client accepts a stream, the AI
+    Gateway fails every tool call whose upstream answers with one (Learn, DeepWiki, ARM MCP: -32603 "Federated tool
+    invocation failed: the upstream response was invalid or incomplete"); with JSON only, it converts the upstream
+    stream and returns plain JSON (A/B tested 13 Dec 2026). GET (the optional server stream) is left alone.
+    """
+    if request.method == "POST":
+        request.headers["accept"] = "application/json"
+
+
+@asynccontextmanager
+async def user_mcp_tools(turn_context: Any = None) -> AsyncIterator[list[MCPStreamableHTTPTool]]:
+    """Connected MCP tools for this turn's user; empty when nobody is signed in."""
+
+    assertion = current_user_assertion()
+    if not (assertion and settings.tenant_id):
+        yield []
+        return
+    async with AsyncExitStack() as stack:
+        tools: list[MCPStreamableHTTPTool] = []
+        for server in [*await workiq_servers_for_turn(assertion, turn_context), *ai_gateway_servers()]:
+            try:
+                token = await obo_token(assertion, server.scope)
+                headers = {**server.headers, "Authorization": f"Bearer {token}"}
+                transport: dict[str, Any] = {"static_headers": headers}
+                if server.json_only:
+                    # Our own client so a request hook can set Accept after the MCP client's headers.
+                    client = httpx2.AsyncClient(
+                        headers=headers,
+                        timeout=httpx2.Timeout(settings.mcp_timeout_seconds),
+                        event_hooks={"request": [json_only_accept]},
+                    )
+                    stack.push_async_callback(client.aclose)
+                    transport = {"http_client": client}
+                tool = MCPStreamableHTTPTool(
+                    name=server.name,
+                    url=server.url,
+                    load_prompts=False,
+                    request_timeout=settings.mcp_timeout_seconds,
+                    **transport,
+                )
+                try:
+                    async with asyncio.timeout(settings.mcp_connect_timeout_seconds):
+                        await stack.enter_async_context(tool)
+                except BaseException:
+                    await tool.close()
+                    raise
+                advertised = [function.name for function in tool.functions]
+                tool.allowed_tools = select_tools(server, advertised)
+                logger.info(
+                    "MCP %s: exposed %s; hidden %s",
+                    server.name,
+                    tool.allowed_tools,
+                    sorted(set(advertised) - set(tool.allowed_tools)),
+                )
+                tools.append(tool)
+            except TimeoutError:
+                logger.warning("MCP %s unavailable: no connection within %ss", server.name, settings.mcp_connect_timeout_seconds)
+            except Exception as exc:  # noqa: BLE001 - one unavailable server shouldn't fail the turn
+                logger.warning("MCP %s unavailable: %s", server.name, exc)
+        yield tools

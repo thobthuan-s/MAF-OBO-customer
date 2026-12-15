@@ -1,0 +1,55 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.22/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.22",
+  "version": "1.0.0",
+  "id": "${TEAMS_APP_ID}",
+  "developer": {
+    "name": "<publisher>",
+    "websiteUrl": "https://${BOT_DOMAIN}",
+    "privacyUrl": "https://${BOT_DOMAIN}/privacy",
+    "termsOfUseUrl": "https://${BOT_DOMAIN}/terms"
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "name": {
+    "short": "${AGENT_NAME}",
+    "full": "${AGENT_NAME}: mail, SharePoint and Microsoft 365 assistant (acts as you)"
+  },
+  "description": {
+    "short": "Your mail, SharePoint and Microsoft 365, with your own access.",
+    "full": "Microsoft Agent Framework agent. Microsoft 365 calls run on your behalf through Entra Agent ID OBO; prompts, tool data and replies are checked by Microsoft Purview."
+  },
+  "accentColor": "#FFFFFF",
+  "copilotAgents": {
+    "customEngineAgents": [
+      {
+        "id": "${BOT_APP_ID}",
+        "type": "bot"
+      }
+    ]
+  },
+  "bots": [
+    {
+      "botId": "${BOT_APP_ID}",
+      "scopes": [
+        "personal"
+      ],
+      "supportsFiles": false,
+      "isNotificationOnly": false
+    }
+  ],
+  "permissions": [
+    "identity",
+    "messageTeamMembers"
+  ],
+  "validDomains": [
+    "${BOT_DOMAIN}",
+    "token.botframework.com"
+  ],
+  "webApplicationInfo": {
+    "id": "${BOT_APP_ID}",
+    "resource": "api://botid-${BOT_APP_ID}"
+  }
+}

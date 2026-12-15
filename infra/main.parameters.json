@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": { "value": "${AZURE_ENV_NAME}" },
+    "location": { "value": "${AZURE_LOCATION}" },
+    "resourceGroupName": { "value": "${AZURE_RESOURCE_GROUP=set-by-preprovision}" },
+    "agentName": { "value": "${AGENT_NAME=set-by-preprovision}" },
+    "tenantId": { "value": "${AZURE_TENANT_ID=set-by-preprovision}" },
+    "managedIdentityName": { "value": "${MANAGED_IDENTITY_NAME=set-by-preprovision}" },
+    "managedIdentityPrincipalId": { "value": "${MANAGED_IDENTITY_PRINCIPAL_ID=set-by-preprovision}" },
+    "managedIdentityClientId": { "value": "${MANAGED_IDENTITY_CLIENT_ID=set-by-preprovision}" },
+    "blueprintAppId": { "value": "${BLUEPRINT_APP_ID=set-by-preprovision}" },
+    "agentIdentityAppId": { "value": "${AGENT_IDENTITY_APP_ID=set-by-preprovision}" },
+    "botAppId": { "value": "${BOT_APP_ID=set-by-preprovision}" },
+    "oauthUniqueId": { "value": "${OAUTH_UNIQUE_ID=set-by-preprovision}" },
+    "foundryLocation": { "value": "${FOUNDRY_LOCATION=eastus2}" },
+    "modelName": { "value": "${MODEL_NAME=gpt-5.6-terra}" },
+    "modelVersion": { "value": "${MODEL_VERSION=2026-07-09}" },
+    "modelCapacity": { "value": "${MODEL_CAPACITY=100}" },
+    "reasoningEffort": { "value": "${MODEL_REASONING_EFFORT=medium}" },
+    "enableAzureTools": { "value": "${ENABLE_AZURE_TOOLS=true}" },
+    "aiGatewayIdentityName": { "value": "${AIGW_IDENTITY_NAME=}" },
+    "aiGatewayIdentityClientId": { "value": "${AIGW_IDENTITY_CLIENT_ID=}" },
+    "armExchangeAppId": { "value": "${ARM_EXCHANGE_APP_ID=}" },
+    "deployerPrincipalId": { "value": "${DEPLOYER_PRINCIPAL_ID=}" },
+    "aiGatewayToolUsers": { "value": "${AI_GATEWAY_TOOL_USERS=}" },
+    "enableToolThreatProtection": { "value": "${ENABLE_TOOL_THREAT_PROTECTION=true}" },
+    "workiqServers": { "value": "${WORKIQ_SERVERS=mcp_MailTools,mcp_SharePointRemoteServer,mcp_Admin365_GraphTools}" },
+    "mcpWriteTools": { "value": "${MCP_WRITE_TOOLS=}" },
+    "mafOboImage": { "value": "${SERVICE_MAF_OBO_IMAGE_NAME=}" }
+  }
+}

@@ -1,0 +1,27 @@
+# Teams / Activity host (Microsoft 365 Agents SDK; replaces the archived Bot Framework SDK)
+microsoft-agents-activity==1.10.0
+microsoft-agents-hosting-core==1.10.0
+microsoft-agents-hosting-aiohttp==1.10.0
+microsoft-agents-authentication-msal==1.10.0
+aiohttp==3.13.5
+
+# Microsoft Agent Framework + Azure OpenAI client + Purview middleware (beta)
+agent-framework-core==1.26.0
+agent-framework-openai==1.18.2
+agent-framework-purview==1.0.0b261112
+# MCP client used by MAF's MCPStreamableHTTPTool (Work IQ, AI Gateway); optional extras of agent-framework-core
+mcp==2.3.0
+tenacity==9.2.1
+
+# Agent 365 observability (Microsoft OpenTelemetry Distro; MAF auto-instrumentation + Agent 365 exporter)
+microsoft-opentelemetry==1.6.0
+# Agent 365 tooling core (real-time protection chat history, optional gateway discovery). The Agent Framework
+# extension isn't used: it pins agent-framework-core<1.23 and mcp<2.
+microsoft-agents-a365-tooling==3.0.0
+
+# Identity, HTTP, config
+azure-identity==1.27.1
+httpx==0.28.1
+defusedxml==0.7.1
+pydantic-settings>=2.7.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0

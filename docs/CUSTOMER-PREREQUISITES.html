@@ -1,0 +1,134 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MAF-OBO prerequisites</title><style>body{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif;color:#1b1b1b;line-height:1.55;margin:0;background:#f5f6f8}
+main{max-width:980px;margin:0 auto;padding:32px 40px 64px;background:#fff;box-shadow:0 0 12px rgba(0,0,0,.06)}
+h1{color:#0f6cbd;border-bottom:3px solid #0f6cbd;padding-bottom:8px}h2{color:#0f6cbd;margin-top:2em;border-bottom:1px solid #e1e1e1;padding-bottom:4px}h3{margin-top:1.6em}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:.93em}th,td{border:1px solid #d6d6d6;padding:6px 10px;text-align:left;vertical-align:top}th{background:#eef4fb}
+code{background:#f1f1f1;padding:1px 5px;border-radius:3px;font-family:Consolas,Menlo,monospace;font-size:.9em}pre{background:#1e1e1e;color:#eee;padding:14px;border-radius:6px;overflow:auto}pre code{background:none;color:inherit;padding:0}
+img{max-width:100%;border:1px solid #ddd;border-radius:4px;margin:8px 0}a{color:#0f6cbd}blockquote{border-left:4px solid #0f6cbd;margin:0;padding:4px 16px;background:#f3f8fd}
+nav{background:#f3f8fd;border:1px solid #d6e6f5;border-radius:6px;padding:12px 20px;margin:16px 0}nav ul{margin:6px 0;padding-left:18px}nav li.d3{margin-left:18px;font-size:.92em}
+footer{color:#777;font-size:.85em;margin-top:40px;border-top:1px solid #eee;padding-top:8px}@media print{body{background:#fff}main{box-shadow:none}nav{display:none}}</style></head><body><main><h1 id="maf-obo-prerequisites">MAF-OBO: prerequisites</h1>
+<p>Microsoft Agent Framework agent for Microsoft Teams and Microsoft 365 Copilot that works <strong>on behalf of the signed-in user</strong> (Entra Agent ID), with Work IQ, Azure AI Gateway and Microsoft Purview DLP / DSPM.</p>
+<h2 id="1-licensing-and-tenant">1. Licensing and tenant</h2>
+<ul>
+<li>Microsoft 365 with <strong>Agent 365</strong> licensing (for example Microsoft 365 E7, or an Agent 365 / Agent Frontier SKU) and <strong>Frontier programme</strong> enrolment.</li>
+<li><strong>Microsoft Entra ID P1 or P2</strong> (included in Microsoft 365 E3/E5/E7).</li>
+<li><strong>Microsoft Purview pay-as-you-go billing</strong> linked to an Azure subscription, for DLP and for capturing prompts and responses.</li>
+<li>Each user of the agent: <strong>Microsoft Teams</strong> and <strong>Microsoft 365 Copilot</strong> licences, plus an Exchange Online mailbox and SharePoint/OneDrive.</li>
+</ul>
+<h2 id="2-azure-subscription">2. Azure subscription</h2>
+<ul>
+<li>A region where <strong>Azure AI Gateway</strong> and the model (<code>gpt-5.6-terra</code> by default) are available, for example Southeast Asia, East US 2 or Sweden Central.</li>
+<li>Model quota of about <strong>100K tokens per minute</strong>. The preflight check confirms it.</li>
+<li>Permission to create a <strong>new resource group</strong>.</li>
+</ul>
+<h2 id="3-the-person-who-deploys">3. The person who deploys</h2>
+<ul>
+<li><p>A <strong>member</strong> account in the tenant (not a guest).</p>
+</li>
+<li><p><strong>Global Administrator</strong>, or this set of roles (tested end to end without Global Admin):</p>
+<table>
+<thead>
+<tr>
+<th>Role</th>
+<th>Used for</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Agent ID Developer</td>
+<td>Creating the agent&#39;s Blueprint and Agent Identity</td>
+</tr>
+<tr>
+<td>Cloud Application Administrator</td>
+<td>App registrations and tenant-wide consent</td>
+</tr>
+<tr>
+<td>Agent Registry Administrator</td>
+<td>Registering the agent in Agent 365</td>
+</tr>
+<tr>
+<td>Teams Administrator</td>
+<td>Publishing the Teams / Copilot app</td>
+</tr>
+<tr>
+<td>Compliance Administrator</td>
+<td>Purview DLP and DSPM policies</td>
+</tr>
+</tbody></table>
+</li>
+<li><p><strong>Owner</strong> on the Azure subscription, or Contributor + User Access Administrator.</p>
+</li>
+<li><p>To view the audit evidence afterwards: <strong>Audit Reader</strong>, <strong>Data Security AI Content Viewers</strong> and <strong>eDiscovery Manager</strong> in Purview.</p>
+</li>
+</ul>
+<h2 id="4-deployment-machine-windows-macos-or-linux">4. Deployment machine (Windows, macOS or Linux)</h2>
+<p>Install these before deployment day (or let the preflight install them; see below). Linux: see section 3.1 of the deployment guide.</p>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Version</th>
+<th>Why</th>
+<th>Install (Windows / macOS)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>PowerShell</strong></td>
+<td>7.2 or later</td>
+<td>Runs the setup scripts</td>
+<td><code>winget install -e --id Microsoft.PowerShell</code> / <code>brew install powershell</code></td>
+</tr>
+<tr>
+<td><strong>Azure CLI</strong> (<code>az</code>)</td>
+<td>latest (tested 2.78)</td>
+<td>Signs in, creates the Entra apps and permissions</td>
+<td><code>winget install -e --id Microsoft.AzureCLI</code> / <code>brew install azure-cli</code></td>
+</tr>
+<tr>
+<td><strong>Azure Developer CLI</strong> (<code>azd</code>)</td>
+<td>latest (tested 1.40)</td>
+<td>Runs the whole deployment (<code>azd up</code>)</td>
+<td><code>winget install -e --id Microsoft.Azd</code> / <code>brew tap azure/azd &amp;&amp; brew install azd</code></td>
+</tr>
+<tr>
+<td><strong>.NET SDK</strong></td>
+<td>8</td>
+<td>Installs and runs the Agent 365 CLI</td>
+<td><code>winget install -e --id Microsoft.DotNet.SDK.8</code> / <code>curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0</code></td>
+</tr>
+<tr>
+<td><strong>Agent 365 CLI</strong> (<code>a365</code>)</td>
+<td>2.0.4</td>
+<td>Creates the agent&#39;s Blueprint, Agent Identity and Agent 365 registration</td>
+<td><code>dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --version 2.0.4</code></td>
+</tr>
+<tr>
+<td><strong>PowerShell modules</strong> Microsoft.Graph.Authentication, Microsoft.Graph.Applications</td>
+<td>latest</td>
+<td>Required by the Agent 365 CLI</td>
+<td><code>Install-Module Microsoft.Graph.Authentication, Microsoft.Graph.Applications -Scope CurrentUser</code></td>
+</tr>
+<tr>
+<td><strong>PowerShell module</strong> ExchangeOnlineManagement</td>
+<td>latest</td>
+<td>Creates the Purview DLP policy</td>
+<td><code>Install-Module ExchangeOnlineManagement -Scope CurrentUser</code></td>
+</tr>
+<tr>
+<td><strong>Browser</strong></td>
+<td>any</td>
+<td>Sign-in codes during deployment</td>
+<td>—</td>
+</tr>
+</tbody></table>
+<ul>
+<li><strong>Shortcut:</strong> with only PowerShell installed, run <code>pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install</code>. It installs everything missing above, then checks the rest.</li>
+<li><strong>Not needed:</strong> Docker, Python, Node.js or Visual Studio; the container is built in Azure.</li>
+<li><strong>Network:</strong> the machine needs to reach Azure, Microsoft Entra, Microsoft Graph, and the package sources above (winget / Homebrew, nuget.org, PowerShell Gallery), or your internal mirrors of them.</li>
+</ul>
+<h2 id="5-agree-before-deployment-day">5. Agree before deployment day</h2>
+<ul>
+<li>The <strong>agent name</strong> (20 characters or fewer, unique in the tenant) and the <strong>Azure region</strong>.</li>
+<li><strong>Who</strong> will get access to the Azure tools.</li>
+<li>About <strong>30 minutes</strong> with the deployer: about 15 for <code>azd up</code>, plus the portal steps (publish the Teams app, Purview DLP and DSPM).</li>
+</ul>
+<p>Full details: <code>docs/CUSTOMER-DEPLOYMENT-GUIDE.html</code>, section 3.</p>
+</main></body></html>

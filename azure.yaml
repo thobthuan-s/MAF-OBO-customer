@@ -1,0 +1,33 @@
+# MAF-OBO as a reusable deployment: `azd up` in a tenant that passes `a365 setup requirements`.
+# See README.md "Deploy to another tenant".
+name: maf-obo
+metadata:
+  template: maf-obo@1.0.0
+
+infra:
+  provider: bicep
+  path: infra
+  module: main
+
+services:
+  maf-obo:
+    project: .
+    language: python
+    host: containerapp
+    docker:
+      path: Dockerfile
+      remoteBuild: true
+      buildArgs:
+        - PIP_INDEX_URL=${PIP_INDEX_URL}
+
+hooks:
+  preprovision:
+    shell: pwsh
+    run: ./scripts/Initialize-MafOboEntra.ps1
+    interactive: true
+    continueOnError: false
+  postdeploy:
+    shell: pwsh
+    run: ./scripts/New-MafOboTeamsPackage.ps1
+    interactive: true
+    continueOnError: true

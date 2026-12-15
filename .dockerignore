@@ -1,0 +1,14 @@
+.env
+.env.local
+a365.generated.config*.json
+a365.config.json
+.venv/
+__pycache__/
+.pytest_cache/
+tests/
+docs/
+appManifest/
+.azure/
+infra/
+scripts/
+azure.yaml

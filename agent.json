@@ -1,0 +1,12 @@
+{
+  "name": "MAF-OBO",
+  "type": "agent-framework",
+  "language": "python",
+  "framework": "microsoft-agent-framework",
+  "hostSdk": "microsoft-365-agents-sdk",
+  "deployment": "container-apps",
+  "surface": "teams-custom-engine-agent",
+  "port": 8080,
+  "agentIdMode": "entra-agent-id-obo-no-agent-user",
+  "description": "MAF agent acting on behalf of the signed-in user (Agent ID two-step OBO), with a news tool and Purview chat middleware."
+}

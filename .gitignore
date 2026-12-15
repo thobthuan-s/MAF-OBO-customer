@@ -1,0 +1,13 @@
+# Written by a365 setup all; contains the Blueprint client secret. MAF-OBO reads .env.local only.
+.env
+.env.local
+.azure/
+.DS_Store
+a365.config.json
+a365.generated.config.json
+a365.generated.config.*.json
+appManifest/manifest.json
+appManifest/*.zip
+.venv/
+__pycache__/
+.pytest_cache/
