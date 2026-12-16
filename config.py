@@ -112,11 +112,12 @@ class Settings(BaseSettings):
 
     # Exact write tool names to expose on any MCP server (for example Work IQ send-mail for the Defender demo).
     mcp_write_tools: str = ""
-    # Exact write tool names to expose only behind a human approval (for example SharePoint createSmallTextFile). The
+    # Exact write tool names to expose only behind a human approval (default: SharePoint createSmallTextFile; "none" or
+    # any name no server advertises turns it off). The
     # model can call them, but each call waits for an approval card bound to that call and its arguments; the host,
     # not the model, matches the decision to the call. Keep every sibling write tool hidden, or the model can go around
     # the gate.
-    mcp_approval_tools: str = ""
+    mcp_approval_tools: str = "createSmallTextFile"
     # Minutes an approval stays open; an expired or superseded one is settled as rejected.
     approval_timeout_minutes: int = 15
     mcp_timeout_seconds: int = 60

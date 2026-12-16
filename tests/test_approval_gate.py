@@ -113,12 +113,15 @@ def test_approval_tools_are_exposed_gated_and_their_siblings_stay_hidden(monkeyp
 
     sharepoint = mcp_servers.McpServer(name="mcp_SharePointRemoteServer", url="u", scope="s")
     advertised = ["findFileOrFolder", GATED, "createSmallBinaryFile", "shareFileOrFolder", "deleteFileOrFolder"]
-    assert mcp_servers.approval_mode() is None
-    assert mcp_servers.select_tools(sharepoint, advertised) == ["findFileOrFolder"]
 
-    monkeypatch.setattr(settings, "mcp_approval_tools", GATED)
+    # On by default: the gated write is exposed behind approval, every sibling write stays hidden.
+    assert settings.mcp_approval_tools == GATED
     assert mcp_servers.select_tools(sharepoint, advertised) == ["findFileOrFolder", GATED]
     assert mcp_servers.approval_mode() == {"always_require_approval": [GATED], "default": "never_require"}
+
+    # "none" (what the deployment guides tell admins to set) turns the write off: only reads remain.
+    monkeypatch.setattr(settings, "mcp_approval_tools", "none")
+    assert mcp_servers.select_tools(sharepoint, advertised) == ["findFileOrFolder"]
 
 
 @pytest.mark.asyncio

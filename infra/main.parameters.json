@@ -28,7 +28,7 @@
     "enableToolThreatProtection": { "value": "${ENABLE_TOOL_THREAT_PROTECTION=true}" },
     "workiqServers": { "value": "${WORKIQ_SERVERS=mcp_MailTools,mcp_SharePointRemoteServer,mcp_Admin365_GraphTools}" },
     "mcpWriteTools": { "value": "${MCP_WRITE_TOOLS=}" },
-    "mcpApprovalTools": { "value": "${MCP_APPROVAL_TOOLS=}" },
+    "mcpApprovalTools": { "value": "${MCP_APPROVAL_TOOLS=createSmallTextFile}" },
     "mafOboImage": { "value": "${SERVICE_MAF_OBO_IMAGE_NAME=}" }
   }
 }

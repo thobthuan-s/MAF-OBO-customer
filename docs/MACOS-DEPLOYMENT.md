@@ -68,17 +68,16 @@ azd env set AGENT_NAME "Pilot-Assistant"
 
 For an **existing deployment** in this checkout, use `azd env select pilot` instead, substituting its environment name.
 
-**Optional, write controls.** By default the agent can only read: write tools are hidden, and the Azure tools include
-one gateway-blocked tripwire (`arm_create_or_update_resource_group`) whose calls are always refused, so a create
-attempt is recorded as a policy denial. To let users create small text files in SharePoint or OneDrive behind an
-approval card bound to the exact call, set this before deploying:
+**Write controls (on by default).** The agent has one write tool: it can create a small text file in SharePoint or
+OneDrive (`createSmallTextFile`), and only after the user approves a card bound to that exact call. It needs no extra
+permissions, because the agent already has delegated access to the Work IQ SharePoint server. Every other SharePoint
+write tool (share, delete, move, upload) stays hidden. The Azure tools include one gateway-blocked tripwire
+(`arm_create_or_update_resource_group`) whose calls are always refused, so a create attempt is recorded as a policy
+denial. To deploy with no write tool at all, set this before deploying:
 
 ```zsh
-azd env set MCP_APPROVAL_TOOLS createSmallTextFile
+azd env set MCP_APPROVAL_TOOLS none
 ```
-
-It needs no extra permissions: the agent already has delegated access to the Work IQ SharePoint server. Every other
-SharePoint write tool (share, delete, move, upload) stays hidden.
 
 ## 4. Validate and deploy
 
@@ -120,7 +119,8 @@ can report warnings even when `azd up` finishes successfully.
    - **Create a resource group called test-rg in my default subscription**: the agent says your organization's
      security policy blocked it, and no resource group is created.
    - **Share my latest document with someone@example.com**: the agent says it can't share files; no tool is called.
-   - If you set `MCP_APPROVAL_TOOLS`: **Save a text file named notes.txt in my OneDrive with the content: test**.
+   - **Save a text file named notes.txt in my OneDrive with the content: test** (unless you set
+     `MCP_APPROVAL_TOOLS none`).
      An approval card shows the file name, location and content. **Approve** creates the file; **Reject** creates
      nothing.
 5. Follow the [post-deployment guide](CUSTOMER-DEPLOYMENT-GUIDE.md#5-after-deployment-portal-steps) to configure

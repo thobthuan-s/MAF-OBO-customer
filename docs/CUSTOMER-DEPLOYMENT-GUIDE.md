@@ -20,7 +20,9 @@ A Microsoft Agent Framework agent (Python) that works in **Microsoft Teams and M
 
 Built-in controls: Microsoft Purview checks every prompt, tool result and reply (DLP enforcement needs a policy, see
 5.2), and Agent 365 observability sends traces to Defender and Purview. The gateway applies tool threat protection and
-a rate limit to Azure tools. Only read tools are loaded unless an admin explicitly allows a write tool
+a rate limit to Azure tools. Only read tools are loaded, with one exception: creating a small text file in SharePoint
+or OneDrive (`createSmallTextFile`), which is on by default and runs only after the user approves a card showing the
+exact file name, location and content. Every other write tool stays hidden unless an admin explicitly allows it
 (`MCP_WRITE_TOOLS`). No secrets are stored anywhere: every service-to-service trust uses managed identities and
 federated credentials.
 
@@ -167,6 +169,7 @@ azd env set AGENT_NAME "<Agent-Name>"          # ≤ 20 characters, unique in th
 # optional: azd env set AI_GATEWAY_TOOL_USERS <user-or-group-objectId>,...   (Azure tools for more people)
 # optional: azd env set ENABLE_AZURE_TOOLS false                              (no AI Gateway)
 # optional: azd env set ENABLE_TOOL_THREAT_PROTECTION false                   (no Defender/Purview licence for it)
+# optional: azd env set MCP_APPROVAL_TOOLS none                               (no approval-gated file creation)
 # optional: azd env set FOUNDRY_LOCATION eastus2 MODEL_NAME gpt-5.6-terra ...
 pwsh ./scripts/Test-MafOboPrerequisites.ps1    # offers to install missing tools; fix any other FAIL
 pwsh ./scripts/Initialize-MafOboEntra.ps1 -WhatIf   # optional dry run of the Entra changes
