@@ -35,8 +35,12 @@ def remember(conversation_id: str, role: str, content: str) -> None:
     turns.append((role, content, datetime.now(timezone.utc)))
 
 
-async def send_chat_history(conversation_id: str, turn_context: Any) -> bool:
-    """Send this turn's message and the earlier history; True when the platform accepted it."""
+async def send_chat_history(conversation_id: str, turn_context: Any, user_message: str | None = None) -> bool:
+    """Send this turn's message and the earlier history; True when the platform accepted it.
+
+    ``user_message`` replaces the activity text for turns without one, such as an approval card submit, so the
+    platform still gets context for the turn in which the approved tool actually runs.
+    """
 
     if not (settings.enable_rtp_chat_history and turn_context is not None):
         return False
@@ -55,7 +59,7 @@ async def send_chat_history(conversation_id: str, turn_context: Any) -> bool:
         request = ChatMessageRequest(
             conversation_id=activity.conversation.id,
             message_id=activity.id,
-            user_message=activity.text,
+            user_message=activity.text or user_message or "",
             chat_history=messages,
         )
         token = await asyncio.to_thread(agent_app_token, TOOLING_GATEWAY_SCOPE)

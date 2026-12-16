@@ -189,14 +189,14 @@ def build_agent() -> Agent:
     )
 
 
-async def _run(agent_input: str | Message, conversation_id: str, turn_context: Any) -> Any:
+async def _run(agent_input: str | Message, conversation_id: str, turn_context: Any, rtp_message: str | None = None) -> Any:
     global _agent
     _agent = _agent or build_agent()
     session = _sessions.get(conversation_id)
     if session is None:
         session = _sessions[conversation_id] = _agent.create_session(session_id=conversation_id)
     # Real-time protection context is sent while the MCP servers connect, and before any tool can run.
-    rtp = asyncio.create_task(send_chat_history(conversation_id, turn_context))
+    rtp = asyncio.create_task(send_chat_history(conversation_id, turn_context, rtp_message))
     try:
         # Work IQ and AI Gateway MCP tools are connected per turn with this user's tokens and closed when the turn ends.
         async with user_mcp_tools(turn_context) as mcp_tools:
@@ -249,7 +249,9 @@ async def _decide(conversation_id: str, pending: PendingApproval, approved: bool
         conversation_id,
     )
     responses = [request.to_function_approval_response(approved=approved) for request in pending.requests]
-    return await _run(Message(role="user", contents=responses), conversation_id, turn_context)
+    calls = "; ".join(f"{name}({', '.join(f'{k}={_short(v)}' for k, v in args.items())})" for name, args in pending.calls)
+    rtp_message = f"[{'Approved' if approved else 'Rejected'} by the user: {calls}]"
+    return await _run(Message(role="user", contents=responses), conversation_id, turn_context, rtp_message)
 
 
 def pending_approval(conversation_id: str) -> PendingApproval | None:

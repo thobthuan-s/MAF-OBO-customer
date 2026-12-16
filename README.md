@@ -66,7 +66,8 @@ Deployment creates a new resource group and billable resources. Review [telemetr
 before using customer data: sensitive-content telemetry is enabled by default.
 
 Download and extract the [ZIP](https://github.com/thobthuan-s/MAF-OBO-customer/archive/refs/heads/main.zip)
-or clone this repository. Open **PowerShell 7.2+** in the folder containing `azure.yaml`. On a fresh machine,
+or clone this repository (on a Mac, follow [Deploy MAF-OBO from macOS](docs/MACOS-DEPLOYMENT.md)).
+Open **PowerShell 7.2+** in the folder containing `azure.yaml`. On a fresh machine,
 run `pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install` first. This attempts to install missing tools.
 Login checks can fail before sign-in. Reopen the terminal if needed. No local Docker or Python is required.
 
@@ -269,9 +270,12 @@ server is a plain MCP backend (`https://learn.microsoft.com/api/mcp`, `https://m
       tool server: AI Gateway → Access → Add role assignment → *Invoke gateway assets only* → *Specific assets*
 - [ ] **ARM only:** each person also needs Azure RBAC (Reader or more) on what they should read. The agent sees exactly
       what that person sees
-- [ ] **ARM tool allowlist on the gateway:** the demo server publishes 4 tools including the write tool
-      `arm_create_or_update_resource_group`. The agent hides it (`AI_GATEWAY_ARM_ALLOWED_TOOLS`), but remove it on the
-      gateway too unless you want writes possible from other clients
+- [ ] **ARM tool allowlist on the gateway:** the upstream ARM MCP server has 20 tools, 5 of them writes. The gateway
+      allowList (`infra/aigateway.bicep`) passes the 3 read tools plus one **tripwire**,
+      `arm_create_or_update_resource_group`, which is on the allowList *and* the blockList: the agent sees it, and every
+      call is refused with "Tool '…' is blocked by the gateway. Do not retry this tool." (a block wins over an allow).
+      That gives a deterministic, alertable denial of an action (scorecard row 27). Keep the blockList entry whenever
+      the tool is on the allowList; to drop the tripwire, remove it from both lists and from `AI_GATEWAY_ARM_ALLOWED_TOOLS`
 - [ ] Both servers: AI Gateway → Policies → **Agent 365 tool threat protection** before and after invocation (already on in the demo)
 - [ ] Container App settings: `AI_GATEWAY_LEARN_MCP_URL`, `AI_GATEWAY_ARM_MCP_URL` (server → Overview → **Endpoint URL**)
 

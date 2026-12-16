@@ -207,6 +207,15 @@ async def test_rtp_chat_history_posts_the_turn_with_the_agent_identity_gateway_t
     assert (body["conversationId"], body["messageId"], body["userMessage"]) == ("a:raw", "activity-1", "read my mail")
     assert [(m["role"], m["content"]) for m in body["chatHistory"]] == [("user", "earlier question")]
 
+    # An approval card submit carries no text: the decision is sent instead, so the turn in which the approved
+    # tool runs still has protection context.
+    card_submit = SimpleNamespace(
+        activity=SimpleNamespace(id="activity-2", text=None, conversation=SimpleNamespace(id="a:raw"))
+    )
+    decision = "[Approved by the user: createSmallTextFile(filename=notes.txt)]"
+    assert await rtp.send_chat_history("key", card_submit, decision) is True
+    assert posted["body"]["userMessage"] == decision
+
 
 @pytest.mark.asyncio
 async def test_rtp_chat_history_failures_never_fail_the_turn(monkeypatch) -> None:
