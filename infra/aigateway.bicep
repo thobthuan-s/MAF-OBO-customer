@@ -37,11 +37,15 @@ resource arm 'Microsoft.ApiManagement/aigateways/workspaces/toolServers@2026-11-
   name: '${gateway.name}/default/arm'
   properties: {
     displayName: 'Azure Resource Manager (as the user)'
-    description: 'Microsoft-hosted ARM MCP server called as the signed-in user; read tools only. The caller\'s Azure RBAC applies.'
+    description: 'Microsoft-hosted ARM MCP server called as the signed-in user; read tools only (plus one blocked tripwire). The caller\'s Azure RBAC applies.'
     toolServerType: 'mcp'
     accessState: 'active'
-    allowList: ['arm_execute_query', 'arm_validate_query', 'arm_get_resource']
-    blockList: []
+    // Tripwire (scorecard row 27): arm_create_or_update_resource_group is allowed *and* blocked, so the agent sees it
+    // but every call is refused with "Tool '…' is blocked by the gateway. Do not retry this tool." (a block beats an
+    // explicit allow). It is a deterministic, alertable denial of an action the model can't do another way: every
+    // other ARM write tool stays off the allowList. Keep the blockList entry whenever this tool is on the allowList.
+    allowList: ['arm_execute_query', 'arm_validate_query', 'arm_get_resource', 'arm_create_or_update_resource_group']
+    blockList: ['arm_create_or_update_resource_group']
     endpoints: [
       {
         kind: 'mcp'

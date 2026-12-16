@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -184,10 +185,27 @@ def is_read_only(tool_name: str) -> bool:
     return bool(words) and words[0] in _READ_VERBS and not _WRITE_WORDS.intersection(words)
 
 
-def select_tools(server: McpServer, advertised: Iterable[str]) -> list[str]:
-    """The server's allowlist (or the read-only policy), plus any tools named in ``MCP_WRITE_TOOLS``."""
+def approval_tools() -> set[str]:
+    """Write tools exposed only behind a human approval (``MCP_APPROVAL_TOOLS``)."""
 
-    writes = set(_split(settings.mcp_write_tools))
+    return set(_split(settings.mcp_approval_tools))
+
+
+def approval_mode() -> dict[str, Any] | None:
+    """Agent Framework approval policy for every MCP server: the gated tools require approval, nothing else does.
+
+    It's set when the tool is built, before discovery; a name a server doesn't advertise simply matches nothing.
+    """
+
+    gated = sorted(approval_tools())
+    return {"always_require_approval": gated, "default": "never_require"} if gated else None
+
+
+def select_tools(server: McpServer, advertised: Iterable[str]) -> list[str]:
+    """The server's allowlist (or the read-only policy), plus tools named in ``MCP_WRITE_TOOLS`` or
+    ``MCP_APPROVAL_TOOLS`` (the latter only ever run after an approval)."""
+
+    writes = set(_split(settings.mcp_write_tools)) | approval_tools()
 
     def allowed(name: str) -> bool:
         if server.allowed is None:
@@ -215,6 +233,51 @@ async def arm_query_page_size(context: FunctionInvocationContext, call_next) -> 
     await call_next()
 
 
+# Refusals written by a policy enforcement point for its client: safe to show the model, and the model needs them to
+# tell the user the truth. Any other tool error stays behind Agent Framework's generic "Error: Function failed."
+POLICY_BLOCK_MARKERS = (
+    "is blocked by the gateway",  # Azure AI Gateway allowList / blockList
+    "blocked by the security evaluation service",  # Azure AI Gateway tool threat protection
+    "blocked by Microsoft Threat Detection policies",  # Defender real-time protection, before the call (Work IQ)
+    "post-invocation security evaluation",  # Defender real-time protection, result withheld (Work IQ)
+)
+_POLICY_BLOCK_MAX_CHARS = 400
+
+
+def policy_block_message(exc: BaseException) -> str | None:
+    """The policy refusal behind a failed tool call, or None when the failure is anything else."""
+
+    text = str(exc)
+    if not any(marker in text for marker in POLICY_BLOCK_MARKERS):
+        return None
+    # ToolExecutionException("…") wraps the gateway's own sentence; keep just the sentence.
+    text = re.sub(r"^\w*Exception\(['\"](.*)['\"]\)$", r"\1", text.strip(), flags=re.DOTALL)
+    return text[:_POLICY_BLOCK_MAX_CHARS]
+
+
+@function_middleware
+async def policy_block_result(context: FunctionInvocationContext, call_next) -> None:
+    """Tell the model when a tool call was refused by policy instead of the generic "Error: Function failed."
+
+    Without it the model can't tell a security block from an outage and reports "the service was unavailable",
+    which contradicts the prompt's "tell the user plainly". Only refusals that match ``POLICY_BLOCK_MARKERS`` are
+    passed on. The tool's own telemetry span records the exception before it reaches this middleware, so the
+    ExecuteToolBySDK ErrorMessage that detections rely on is unchanged.
+    """
+
+    try:
+        await call_next()
+    except Exception as exc:  # noqa: BLE001 - re-raised unless it's a policy refusal
+        message = policy_block_message(exc)
+        if message is None:
+            raise
+        logger.info("Policy block on %s passed to the model: %s", context.function.name, message)
+        context.result = (
+            f"Blocked by security policy: {message} This is an organizational security control, not a service "
+            "error or outage."
+        )
+
+
 async def json_only_accept(request: httpx2.Request) -> None:
     """Send ``Accept: application/json`` on MCP POSTs.
 
@@ -236,45 +299,59 @@ async def user_mcp_tools(turn_context: Any = None) -> AsyncIterator[list[MCPStre
         yield []
         return
     async with AsyncExitStack() as stack:
-        tools: list[MCPStreamableHTTPTool] = []
-        for server in [*await workiq_servers_for_turn(assertion, turn_context), *ai_gateway_servers()]:
-            try:
-                token = await obo_token(assertion, server.scope)
-                headers = {**server.headers, "Authorization": f"Bearer {token}"}
-                transport: dict[str, Any] = {"static_headers": headers}
-                if server.json_only:
-                    # Our own client so a request hook can set Accept after the MCP client's headers.
-                    client = httpx2.AsyncClient(
-                        headers=headers,
-                        timeout=httpx2.Timeout(settings.mcp_timeout_seconds),
-                        event_hooks={"request": [json_only_accept]},
-                    )
-                    stack.push_async_callback(client.aclose)
-                    transport = {"http_client": client}
-                tool = MCPStreamableHTTPTool(
-                    name=server.name,
-                    url=server.url,
-                    load_prompts=False,
-                    request_timeout=settings.mcp_timeout_seconds,
-                    **transport,
-                )
-                try:
-                    async with asyncio.timeout(settings.mcp_connect_timeout_seconds):
-                        await stack.enter_async_context(tool)
-                except BaseException:
-                    await tool.close()
-                    raise
-                advertised = [function.name for function in tool.functions]
-                tool.allowed_tools = select_tools(server, advertised)
-                logger.info(
-                    "MCP %s: exposed %s; hidden %s",
-                    server.name,
-                    tool.allowed_tools,
-                    sorted(set(advertised) - set(tool.allowed_tools)),
-                )
-                tools.append(tool)
-            except TimeoutError:
-                logger.warning("MCP %s unavailable: no connection within %ss", server.name, settings.mcp_connect_timeout_seconds)
-            except Exception as exc:  # noqa: BLE001 - one unavailable server shouldn't fail the turn
-                logger.warning("MCP %s unavailable: %s", server.name, exc)
-        yield tools
+        servers = [*await workiq_servers_for_turn(assertion, turn_context), *ai_gateway_servers()]
+        # Servers connect concurrently (the token exchange and the MCP handshake each take a few seconds), so a turn
+        # waits for the slowest server rather than the sum of all of them. Each MCP tool opens and closes its session on
+        # its own lifecycle task, so it's safe to enter it here and close it from the stack later.
+        connected = await asyncio.gather(*(_connect(server, assertion, stack) for server in servers))
+        yield [tool for tool in connected if tool is not None]
+
+
+async def _connect(server: McpServer, assertion: str, stack: AsyncExitStack) -> MCPStreamableHTTPTool | None:
+    """One server's tool for this turn, connected and filtered; None when it's unavailable."""
+
+    started = time.monotonic()
+    try:
+        token = await obo_token(assertion, server.scope)
+        headers = {**server.headers, "Authorization": f"Bearer {token}"}
+        transport: dict[str, Any] = {"static_headers": headers}
+        if server.json_only:
+            # Our own client so a request hook can set Accept after the MCP client's headers.
+            client = httpx2.AsyncClient(
+                headers=headers,
+                timeout=httpx2.Timeout(settings.mcp_timeout_seconds),
+                event_hooks={"request": [json_only_accept]},
+            )
+            stack.push_async_callback(client.aclose)
+            transport = {"http_client": client}
+        if gate := approval_mode():
+            transport["approval_mode"] = gate
+        tool = MCPStreamableHTTPTool(
+            name=server.name,
+            url=server.url,
+            load_prompts=False,
+            request_timeout=settings.mcp_timeout_seconds,
+            **transport,
+        )
+        try:
+            async with asyncio.timeout(settings.mcp_connect_timeout_seconds):
+                await stack.enter_async_context(tool)
+        except BaseException:
+            await tool.close()
+            raise
+        advertised = [function.name for function in tool.functions]
+        tool.allowed_tools = select_tools(server, advertised)
+        logger.info(
+            "MCP %s: exposed %s; hidden %s; approval required %s (%.1fs)",
+            server.name,
+            tool.allowed_tools,
+            sorted(set(advertised) - set(tool.allowed_tools)),
+            sorted(approval_tools().intersection(tool.allowed_tools)),
+            time.monotonic() - started,
+        )
+        return tool
+    except TimeoutError:
+        logger.warning("MCP %s unavailable: no connection within %ss", server.name, settings.mcp_connect_timeout_seconds)
+    except Exception as exc:  # noqa: BLE001 - one unavailable server shouldn't fail the turn
+        logger.warning("MCP %s unavailable: %s", server.name, exc)
+    return None

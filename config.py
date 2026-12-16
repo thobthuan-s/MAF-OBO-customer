@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     # Extra output_messages span per turn (AISpanOutput in Defender), in addition to the reply on invoke_agent.
     emit_output_span: bool = True
     content_filter_message: str = "Your request was blocked by the content safety policy, so I can't answer it."
+    # The model provider's own cybersecurity classifier (HTTP 400 "flagged for possible cybersecurity risk").
+    cyber_risk_message: str = (
+        "Your request was flagged by the model provider's cybersecurity safety check, so I can't help with it."
+    )
 
     # --- Agent 365 real-time threat protection: send the user message + recent history each turn ---
     enable_rtp_chat_history: bool = True
@@ -108,6 +112,13 @@ class Settings(BaseSettings):
 
     # Exact write tool names to expose on any MCP server (for example Work IQ send-mail for the Defender demo).
     mcp_write_tools: str = ""
+    # Exact write tool names to expose only behind a human approval (for example SharePoint createSmallTextFile). The
+    # model can call them, but each call waits for an approval card bound to that call and its arguments; the host,
+    # not the model, matches the decision to the call. Keep every sibling write tool hidden, or the model can go around
+    # the gate.
+    mcp_approval_tools: str = ""
+    # Minutes an approval stays open; an expired or superseded one is settled as rejected.
+    approval_timeout_minutes: int = 15
     mcp_timeout_seconds: int = 60
     # Cap on connecting to one MCP server at the start of a turn (servers connect one after another, and the MCP
     # client's own connect timeout is mcp_timeout_seconds plus a recovery attempt). A server that misses it is skipped.

@@ -12,12 +12,22 @@ Its token provider is the per-turn OBO Graph token: Purview takes the user from 
 the Agent Identity app ID, so a DLP policy scoped to that app ID applies.
 By default it's wrapped by ``purview_delta.NewMessagesPurviewChatMiddleware`` so each message is sent once per
 conversation rather than the whole history on every model call.
+
+Approval gate: tools in ``MCP_APPROVAL_TOOLS`` make the run stop before the call with a ``function_approval_request``
+(the tool name and its exact arguments). The request is kept per conversation; the host shows it on a card and
+``resolve_approval`` resumes the run with the decision on the same session. Agent Framework binds the response to the
+request it recorded in that session, so an approval can't be replayed or forged from message history. A new message
+while an approval is open, or an expired approval, settles it as rejected first, so the call never stays half-open.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +35,8 @@ from agent_framework import (
     Agent,
     AgentSession,
     CharacterEstimatorTokenizer,
+    Content,
+    Message,
     SelectiveToolCallCompactionStrategy,
     SlidingWindowStrategy,
     TokenBudgetComposedStrategy,
@@ -34,10 +46,10 @@ from agent_framework.openai import OpenAIChatClient, OpenAIChatCompletionClient
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 
 from config import settings
-from purview_delta import NewMessagesPurviewChatMiddleware
+from purview_delta import ConversationPurviewChatMiddleware, NewMessagesPurviewChatMiddleware
 from rtp import remember, send_chat_history
 from tools import ALL_TOOLS
-from tools.mcp_servers import arm_query_page_size, user_mcp_tools
+from tools.mcp_servers import arm_query_page_size, policy_block_result, user_mcp_tools
 from user_context import graph_token
 
 logger = logging.getLogger(__name__)
@@ -45,6 +57,43 @@ logger = logging.getLogger(__name__)
 _PROMPT = Path(__file__).with_name("agent-prompt.txt")
 _agent: Agent | None = None
 _sessions: dict[str, AgentSession] = {}
+
+
+@dataclass
+class PendingApproval:
+    """Tool calls waiting for the requester's decision, as Agent Framework recorded them."""
+
+    requests: list[Content]
+    requester: str | None = None
+    created: float = field(default_factory=time.time)
+
+    @property
+    def code(self) -> str:
+        """Short code shown on the card; a decision must carry it, so it applies to these exact calls only."""
+        ids = "|".join(str(r.id) for r in self.requests)
+        return hashlib.sha256(ids.encode()).hexdigest()[:6].upper()
+
+    @property
+    def calls(self) -> list[tuple[str, dict[str, Any]]]:
+        """(tool name, arguments) of each call, for display."""
+        result = []
+        for request in self.requests:
+            call = request.function_call
+            arguments = call.arguments if call is not None else {}
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments or "{}")
+                except ValueError:
+                    arguments = {"arguments": arguments}
+            result.append((call.name if call is not None else "<unknown>", arguments if isinstance(arguments, dict) else {}))
+        return result
+
+    @property
+    def expired(self) -> bool:
+        return time.time() - self.created > settings.approval_timeout_minutes * 60
+
+
+_pending: dict[str, PendingApproval] = {}
 
 
 def purview_middleware() -> PurviewChatPolicyMiddleware:
@@ -60,7 +109,9 @@ def purview_middleware() -> PurviewChatPolicyMiddleware:
         purview_settings["purview_app_location"] = PurviewAppLocation(
             location_type=PurviewLocationType.APPLICATION, location_value=settings.agent_identity_app_id
         )
-    middleware = NewMessagesPurviewChatMiddleware if settings.purview_new_messages_only else PurviewChatPolicyMiddleware
+    middleware = (
+        NewMessagesPurviewChatMiddleware if settings.purview_new_messages_only else ConversationPurviewChatMiddleware
+    )
     return middleware(graph_token, purview_settings)
 
 
@@ -92,7 +143,11 @@ def build_agent() -> Agent:
         else AzureCliCredential()
     )
     # Client-level function middleware runs for every tool call, including the per-turn MCP tools.
-    middleware = [*([purview_middleware()] if settings.enable_purview else []), arm_query_page_size]
+    middleware = [
+        *([purview_middleware()] if settings.enable_purview else []),
+        arm_query_page_size,
+        policy_block_result,
+    ]
     if settings.azure_openai_api == "responses":
         client = OpenAIChatClient(
             model=settings.azure_openai_deployment,
@@ -134,7 +189,7 @@ def build_agent() -> Agent:
     )
 
 
-async def run_turn(message: str, conversation_id: str, turn_context: Any = None) -> str:
+async def _run(agent_input: str | Message, conversation_id: str, turn_context: Any) -> Any:
     global _agent
     _agent = _agent or build_agent()
     session = _sessions.get(conversation_id)
@@ -146,10 +201,84 @@ async def run_turn(message: str, conversation_id: str, turn_context: Any = None)
         # Work IQ and AI Gateway MCP tools are connected per turn with this user's tokens and closed when the turn ends.
         async with user_mcp_tools(turn_context) as mcp_tools:
             await rtp
-            response = await _agent.run(message, session=session, tools=mcp_tools or None)
+            return await _agent.run(agent_input, session=session, tools=mcp_tools or None)
     finally:
         rtp.cancel()
-    reply = response.text or "I don't have an answer for that."
-    remember(conversation_id, "user", message)
+
+
+def approval_text(pending: PendingApproval) -> str:
+    """Plain-text form of the approval request (the card's fallback, and what's remembered for RTP)."""
+    calls = "; ".join(f"{name}({', '.join(f'{k}={_short(v)}' for k, v in args.items())})" for name, args in pending.calls)
+    return (
+        f"Approval needed before I run {calls}. Reply 'approve {pending.code}' or 'reject {pending.code}' "
+        f"(open for {settings.approval_timeout_minutes} minutes)."
+    )
+
+
+def _short(value: Any, limit: int = 80) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _finish(conversation_id: str, user_text: str, response: Any, requester: str | None) -> str:
+    requests = [r for r in response.user_input_requests if r.type == "function_approval_request"]
+    if requests:
+        pending = _pending[conversation_id] = PendingApproval(requests, requester)
+        logger.info(
+            "Approval requested (MAF-OBO approval gate): code=%s tools=%s conversation=%s",
+            pending.code,
+            [name for name, _ in pending.calls],
+            conversation_id,
+        )
+        reply = response.text or approval_text(pending)
+    else:
+        reply = response.text or "I don't have an answer for that."
+    remember(conversation_id, "user", user_text)
     remember(conversation_id, "assistant", reply)
     return reply
+
+
+async def _decide(conversation_id: str, pending: PendingApproval, approved: bool, turn_context: Any, why: str) -> Any:
+    _pending.pop(conversation_id, None)
+    logger.info(
+        "Approval %s (MAF-OBO approval gate): code=%s tools=%s reason=%s conversation=%s",
+        "granted" if approved else "rejected",
+        pending.code,
+        [name for name, _ in pending.calls],
+        why,
+        conversation_id,
+    )
+    responses = [request.to_function_approval_response(approved=approved) for request in pending.requests]
+    return await _run(Message(role="user", contents=responses), conversation_id, turn_context)
+
+
+def pending_approval(conversation_id: str) -> PendingApproval | None:
+    return _pending.get(conversation_id)
+
+
+async def run_turn(message: str, conversation_id: str, turn_context: Any = None, requester: str | None = None) -> str:
+    pending = _pending.get(conversation_id)
+    if pending is not None:
+        # The user moved on without deciding: settle the open call as rejected so it never stays half-open.
+        await _decide(conversation_id, pending, False, turn_context, "superseded by a new message")
+    response = await _run(message, conversation_id, turn_context)
+    return _finish(conversation_id, message, response, requester)
+
+
+async def resolve_approval(
+    conversation_id: str, code: str, approved: bool, turn_context: Any = None, approver: str | None = None
+) -> str:
+    """Resume the run with the user's decision on the pending calls identified by ``code``."""
+
+    pending = _pending.get(conversation_id)
+    if pending is None or pending.code != code.upper():
+        return "There's no pending approval with that code in this conversation."
+    if pending.requester and approver != pending.requester:
+        logger.warning("Approval refused: approver %s isn't the requester (conversation %s)", approver, conversation_id)
+        return "Only the person who made the request can approve it."
+    why = "user decision"
+    if pending.expired:
+        approved, why = False, "expired"
+    response = await _decide(conversation_id, pending, approved, turn_context, why)
+    decision = "approved" if approved else ("rejected (expired)" if why == "expired" else "rejected")
+    return _finish(conversation_id, f"[{decision} {', '.join(n for n, _ in pending.calls)}]", response, approver)

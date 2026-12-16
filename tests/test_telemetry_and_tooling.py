@@ -91,8 +91,12 @@ async def test_answer_uses_the_bot_conversation_id_for_telemetry_and_a_hashed_ke
         seen["baggage"] = (conversation_id, channel, caller)
         yield
 
-    async def fake_run_turn(_message, key, context):
+    async def fake_run_turn(_message, key, context, requester=None):
+        import user_context
+
         seen["run"] = (key, context)
+        seen["requester"] = requester
+        seen["purview_conversation"] = user_context.current_conversation_id()
         return "hi"
 
     monkeypatch.setattr(host, "turn_baggage", fake_baggage)
@@ -114,6 +118,8 @@ async def test_answer_uses_the_bot_conversation_id_for_telemetry_and_a_hashed_ke
     assert await host.answer("hello", "sso-token", context) == "hi"
     assert seen["baggage"] == ("a:raw", "msteams:COPILOT", caller)
     assert seen["run"] == (host.conversation_key("a:raw"), context)
+    assert seen["purview_conversation"] == "a:raw", "Purview gets the Bot conversation ID, not the hashed key"
+    assert seen["requester"] == USER_OID, "a pending approval is bound to the person who asked"
     assert seen["output"][:3] == ("a:raw", "hi", "sso-token")
 
     seen.clear()
@@ -136,6 +142,21 @@ def test_content_filter_detection_follows_the_exception_chain() -> None:
         assert host.is_content_filter_block(outer)
     assert not host.is_content_filter_block(RuntimeError("timeout"))
     assert not host.is_content_filter_block(None)
+
+
+def test_provider_cyber_classifier_block_gets_its_own_message() -> None:
+    import host
+    from config import settings
+
+    try:
+        try:
+            raise ValueError("Error code: 400 - Invalid prompt: flagged for possible cybersecurity risk.")
+        except ValueError as inner:
+            raise RuntimeError("agent run failed") from inner
+    except RuntimeError as outer:
+        assert host.blocked_reply(outer) == settings.cyber_risk_message
+    assert host.blocked_reply(RuntimeError("content_filter: jailbreak")) == settings.content_filter_message
+    assert host.blocked_reply(RuntimeError("timeout")).startswith("Sorry, I couldn't complete")
 
 
 def _rtp_client(monkeypatch, handler):
@@ -288,6 +309,61 @@ async def test_arm_query_page_size_defaults_top_only_when_the_model_left_paging_
     assert await run("arm_validate_query", {"query": query}) == {"query": query}
 
 
+@pytest.mark.asyncio
+async def test_policy_blocks_reach_the_model_other_errors_stay_generic_and_spans_keep_the_error(spans) -> None:
+    from agent_framework import (
+        Agent,
+        BaseChatClient,
+        ChatMiddlewareLayer,
+        ChatResponse,
+        Content,
+        FunctionInvocationLayer,
+        Message,
+        tool,
+    )
+    from agent_framework.exceptions import ToolExecutionException
+    from opentelemetry.trace import StatusCode
+
+    from tools.mcp_servers import policy_block_message, policy_block_result
+
+    gateway = "Tool 'arm_create_or_update_resource_group' is blocked by the gateway. Do not retry this tool."
+
+    @tool(name="arm_create_or_update_resource_group", description="Create a resource group.")
+    async def blocked(name: str) -> str:
+        raise ToolExecutionException(gateway)
+
+    @tool(name="broken", description="Fails with internal detail.")
+    async def broken(name: str) -> str:
+        raise RuntimeError("upstream 500 at https://internal.example/path?token=abc")
+
+    seen: list[str] = []
+
+    class Scripted(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
+        async def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            last = messages[-1]
+            results = [c for c in last.contents if c.type == "function_result"]
+            if results:
+                seen.append(str(results[0].result))
+                return ChatResponse(messages=[Message(role="assistant", contents=["ok"])])
+            target = "broken" if any("broken" in (c.text or "") for c in last.contents) else blocked.name
+            call = Content.from_function_call(call_id=f"c{len(seen)}", name=target, arguments='{"name": "rg"}')
+            return ChatResponse(messages=[Message(role="assistant", contents=[call])])
+
+    agent = Agent(client=Scripted(middleware=[policy_block_result]), tools=[blocked, broken])
+    await agent.run("create rg")
+    await agent.run("call broken")
+
+    assert seen[0].startswith(f"Blocked by security policy: {gateway}")
+    assert seen[1] == "Error: Function failed.", "other errors keep the framework's generic message"
+    tool_spans = [s for s in spans.get_finished_spans() if s.name.endswith(blocked.name)]
+    assert tool_spans and all(s.status.status_code == StatusCode.ERROR for s in tool_spans), "telemetry keeps the error"
+
+    assert policy_block_message(ToolExecutionException(f'ToolExecutionException("{gateway}")')) == gateway
+    rtp = "Tool call blocked by Microsoft Threat Detection policies. CorrelationId: 00000000-0000-0000-0000-000000000001"
+    assert policy_block_message(RuntimeError(rtp)) == rtp
+    assert policy_block_message(RuntimeError("connection reset")) is None
+
+
 
 @pytest.mark.asyncio
 async def test_purview_checks_each_message_once_and_withholds_blocked_ones_from_later_calls() -> None:
@@ -344,6 +420,51 @@ async def test_purview_checks_each_message_once_and_withholds_blocked_ones_from_
     users["user_id"] = "bob"
     await check([system, prompt], "uploadText", session_id="conv")
     assert sent[-2:] == ["rules", "read my mail"]
+
+
+@pytest.mark.asyncio
+async def test_purview_gets_the_turns_conversation_id_when_the_chat_options_have_none() -> None:
+    from agent_framework import ChatContext, Message
+    from agent_framework.microsoft import PurviewSettings
+
+    import user_context
+    from purview_delta import ConversationPurviewChatMiddleware, NewMessagesPurviewChatMiddleware
+
+    sessions: list[str | None] = []
+
+    class FakeProcessor:
+        async def process_messages(self, messages, activity, session_id=None, user_id=None):
+            sessions.append(session_id)
+            return False, "alice"
+
+    class FakeClient:
+        async def get_user_info_from_token(self, *, tenant_id=None):
+            return {"user_id": "alice"}
+
+    async def call_next() -> None:
+        pass
+
+    prompt = Message(role="user", contents=["hello"])
+    settings = PurviewSettings(app_name="MAF-OBO", tenant_id=TENANT)
+
+    # Responses API with store=False: no conversation_id in the options.
+    delta = NewMessagesPurviewChatMiddleware(lambda: "token", settings)
+    delta._processor._inner, delta._processor._client = FakeProcessor(), FakeClient()
+    with user_context.user_turn("sso", "19:a@thread.v2"):
+        await delta.process(ChatContext(client=None, messages=[prompt], options={}), call_next)
+    assert sessions == ["19:a@thread.v2"], "the processor builds the correlation ID from it"
+
+    # Cleared messages are kept per conversation: the same prompt in another chat is evaluated again.
+    with user_context.user_turn("sso", "19:b@thread.v2"):
+        await delta.process(ChatContext(client=None, messages=[prompt], options={}), call_next)
+    assert sessions[-1] == "19:b@thread.v2"
+
+    stock = ConversationPurviewChatMiddleware(lambda: "token", settings)
+    stock._processor._inner = FakeProcessor()
+    with user_context.user_turn("sso", "19:c@thread.v2"):
+        await stock._processor.process_messages([prompt], "uploadText", session_id=None)
+    assert sessions[-1] == "19:c@thread.v2"
+    assert user_context.current_conversation_id() is None
 
 
 def test_withheld_placeholder_keeps_the_reasoning_and_tool_call_group_replayable() -> None:

@@ -17,6 +17,12 @@ messages, user and app location) and changes what reaches the processor and the 
   processor serialises a tool result as escaped JSON, so an HTML mail reaches Purview as
   ``\\u003cb\\u003eCredit&nbsp;card 4111…``: the model reads it fine, but the "credit card" keyword that the Credit Card
   Number type needs for high confidence is lost. The model still gets the original message.
+
+Both middlewares here also supply the turn's Bot conversation ID. The stock middleware takes it from the chat options,
+which stay empty with the Responses API and ``store=False``; the processor then makes up a GUID per message as the
+Purview correlation ID, so interactions can't be joined to the agent's Agent 365 records, and this module's state would
+be kept per user instead of per conversation. ``ConversationPurviewChatMiddleware`` is the stock behaviour with only
+this change.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ from typing import Any, Awaitable, Callable, Iterable
 
 from agent_framework import ChatContext, Content, Message
 from agent_framework.microsoft import PurviewChatPolicyMiddleware
+
+from user_context import current_conversation_id
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +181,38 @@ class _ConversationState:
         return state
 
 
+def _conversation(session_id: str | None) -> str | None:
+    """The conversation ID from the chat options, else the turn's Bot conversation ID."""
+    return session_id or current_conversation_id()
+
+
+class _WithConversation:
+    """Wraps the Purview processor so every evaluation carries the turn's conversation ID."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def process_messages(
+        self,
+        messages: Iterable[Message],
+        activity: Any,
+        session_id: str | None = None,
+        user_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        return await self._inner.process_messages(messages, activity, session_id=_conversation(session_id), user_id=user_id)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class ConversationPurviewChatMiddleware(PurviewChatPolicyMiddleware):
+    """The stock chat middleware, with the turn's conversation ID passed to Purview."""
+
+    def __init__(self, credential: Any, settings: Any, cache_provider: Any = None) -> None:
+        super().__init__(credential, settings, cache_provider)
+        self._processor = _WithConversation(self._processor)
+
+
 class _NewMessagesOnly:
     """Wraps the Purview processor so ``process_messages`` only evaluates messages it hasn't seen before."""
 
@@ -184,7 +224,7 @@ class _NewMessagesOnly:
 
     async def key(self, session_id: str | None, user_id: str | None = None) -> tuple[str, str]:
         info = await self._client.get_user_info_from_token(tenant_id=self._tenant_id)
-        return session_id or "", (info or {}).get("user_id") or user_id or ""
+        return _conversation(session_id) or "", (info or {}).get("user_id") or user_id or ""
 
     async def process_messages(
         self,
@@ -193,6 +233,7 @@ class _NewMessagesOnly:
         session_id: str | None = None,
         user_id: str | None = None,
     ) -> tuple[bool, str | None]:
+        session_id = _conversation(session_id)
         batch = list(messages)
         cleared, blocked = self._state.get(await self.key(session_id, user_id))
         fresh = [(m, fp) for m in batch if (fp := _fingerprint(m)) not in cleared]

@@ -45,6 +45,8 @@ param aiGatewayToolUsers string = ''
 param enableToolThreatProtection bool = true
 param workiqServers string = 'mcp_MailTools,mcp_SharePointRemoteServer,mcp_Admin365_GraphTools'
 param mcpWriteTools string = ''
+@description('Write tools exposed only behind a human approval card, for example createSmallTextFile.')
+param mcpApprovalTools string = ''
 param otelSensitiveData bool = true
 
 @description('Image deployed by azd (SERVICE_MAF_OBO_IMAGE_NAME); empty on the first provision.')
@@ -103,6 +105,7 @@ module app 'resources.bicep' = {
     aiGatewayArmMcpUrl: enableAzureTools ? aiGateway!.outputs.armMcpUrl : ''
     workiqServers: workiqServers
     mcpWriteTools: mcpWriteTools
+    mcpApprovalTools: mcpApprovalTools
     otelSensitiveData: otelSensitiveData
     mafOboImage: mafOboImage
   }

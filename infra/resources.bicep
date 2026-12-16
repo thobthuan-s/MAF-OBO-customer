@@ -22,6 +22,7 @@ param aiGatewayLearnMcpUrl string
 param aiGatewayArmMcpUrl string
 param workiqServers string
 param mcpWriteTools string
+param mcpApprovalTools string
 param otelSensitiveData bool
 param mafOboImage string
 
@@ -168,8 +169,11 @@ var settings = {
   ENABLE_WORKIQ: 'true'
   WORKIQ_SERVERS: workiqServers
   MCP_WRITE_TOOLS: mcpWriteTools
+  MCP_APPROVAL_TOOLS: mcpApprovalTools
   AI_GATEWAY_LEARN_MCP_URL: aiGatewayLearnMcpUrl
   AI_GATEWAY_ARM_MCP_URL: aiGatewayArmMcpUrl
+  // Matches the gateway allowList in aigateway.bicep, including the blocked tripwire tool (scorecard row 27).
+  AI_GATEWAY_ARM_ALLOWED_TOOLS: 'arm_execute_query,arm_validate_query,arm_get_resource,arm_create_or_update_resource_group'
   LOG_LEVEL: 'INFO'
   PORT: '8080'
 }
