@@ -46,7 +46,7 @@ Install these before deployment day (or let the preflight install them; see belo
 | **PowerShell module** ExchangeOnlineManagement | latest | Creates the Purview DLP policy | `Install-Module ExchangeOnlineManagement -Scope CurrentUser` |
 | **Browser** | any | Sign-in codes during deployment | — |
 
-- **Shortcut:** with only PowerShell installed, run `pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install`. It installs everything missing above, then checks the rest.
+- **Shortcut:** with only PowerShell installed, run `pwsh ./scripts/Test-MafOboPrerequisites.ps1 -ToolsOnly -Install`. It installs everything missing above; after signing in, run it again without the switches to check the rest.
 - **Not needed:** Docker, Python, Node.js or Visual Studio; the container is built in Azure.
 - **Network:** the machine needs to reach Azure, Microsoft Entra, Microsoft Graph, and the package sources above (winget / Homebrew, nuget.org, PowerShell Gallery), or your internal mirrors of them.
 

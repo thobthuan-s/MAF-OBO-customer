@@ -37,14 +37,14 @@ Both get the `main` branch. To deploy a branch that isn't merged yet, clone it b
 ## 2. Install missing tools
 
 ```zsh
-pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install
+pwsh ./scripts/Test-MafOboPrerequisites.ps1 -ToolsOnly -Install
 ```
 
-`-Install` attempts to install Azure CLI, Azure Developer CLI, .NET 8, Agent 365 CLI and PowerShell modules
-without prompting. Omit `-Install` to review the proposed installations first. On managed Macs, make sure
-the approved NuGet and PowerShell package sources are available.
+This checks only the local tools, so it needs no sign-in yet. `-Install` installs whatever is missing (Azure CLI,
+Azure Developer CLI, .NET 8, Agent 365 CLI and PowerShell modules) without prompting; omit it to review the list
+first. It ends with **"Tools ready"**. On managed Macs, make sure the approved NuGet and PowerShell package sources
+are available.
 
-Login checks can fail on this first run because you haven't signed in yet. Resolve any installation errors.
 If the installer puts .NET in `~/.dotnet`, add the `DOTNET_ROOT` and `PATH` exports it prints to `~/.zshrc`.
 Reopen Terminal if needed and return to the project folder.
 
@@ -58,7 +58,8 @@ azd auth login --tenant-id "$tenant"
 az account show --subscription "$subscription" --query '{tenant:tenantId,subscription:id,name:name}' -o table
 ```
 
-Verify the tenant and subscription before continuing. For a **new deployment**, replace the example environment,
+There are two sign-ins because they're two tools: `az` (used by the Entra setup script) and `azd` (creates the
+Azure resources). Use the same account for both. Verify the tenant and subscription before continuing. For a **new deployment**, replace the example environment,
 app region and agent name as needed. Use a unique agent name of at most 20 characters.
 
 ```zsh
@@ -80,6 +81,8 @@ azd env set MCP_APPROVAL_TOOLS none
 ```
 
 ## 4. Validate and deploy
+
+Now that you're signed in, run the full check (roles, licences, Agent 365 CLI, Work IQ servers, model quota):
 
 ```zsh
 pwsh ./scripts/Test-MafOboPrerequisites.ps1
@@ -125,3 +128,6 @@ can report warnings even when `azd up` finishes successfully.
      nothing.
 5. Follow the [post-deployment guide](CUSTOMER-DEPLOYMENT-GUIDE.md#5-after-deployment-portal-steps) to configure
    Purview DLP blocking, optional DSPM content capture and Azure tool access for other users.
+6. Optional: run the [negative tests](CUSTOMER-DEPLOYMENT-GUIDE.md#61-negative-tests-optional-what-you-still-see-without-purview-or-telemetry)
+   to see what Defender and Purview still record with Purview or telemetry switched off. The commands are PowerShell;
+   run them in `pwsh`.

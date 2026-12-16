@@ -68,10 +68,11 @@ before using customer data: sensitive-content telemetry is enabled by default.
 Download and extract the [ZIP](https://github.com/thobthuan-s/MAF-OBO-customer/archive/refs/heads/main.zip)
 or clone this repository (on a Mac, follow [Deploy MAF-OBO from macOS](docs/MACOS-DEPLOYMENT.md)).
 Open **PowerShell 7.2+** in the folder containing `azure.yaml`. On a fresh machine,
-run `pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install` first. This attempts to install missing tools.
-Login checks can fail before sign-in. Reopen the terminal if needed. No local Docker or Python is required.
+run `pwsh ./scripts/Test-MafOboPrerequisites.ps1 -ToolsOnly -Install` first. It installs missing tools and stops
+before any sign-in check. Reopen the terminal if needed. No local Docker or Python is required.
 
-**2. Sign in and select the deployment target.** Use the same account for both sign-ins. For a fresh deployment,
+**2. Sign in and select the deployment target.** Two sign-ins, because `az` (Entra setup) and `azd` (Azure
+resources) are separate tools; use the same account for both. The last line runs the full check. For a fresh deployment,
 choose a new environment name and a unique agent name (at most 20 characters).
 
 ```powershell

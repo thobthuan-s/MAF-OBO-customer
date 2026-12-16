@@ -71,7 +71,8 @@ items, **Entra ID P1/P2** and **Frontier enrolment** yourself.
   page) during `azd up`.
 
 You don't have to install these by hand. The preflight (`Test-MafOboPrerequisites.ps1`) lists anything missing with its
-install command and asks **"Install … now? [Y/n]"** (`-Install` skips the question). It never needs admin rights except
+install command and asks **"Install … now? [Y/n]"** (`-Install` skips the question). On a fresh machine run it with
+`-ToolsOnly` first: it checks and installs the tools and stops before the sign-in checks. It never needs admin rights except
 where the OS package manager does:
 
 | Missing | Windows | macOS | Linux |
@@ -161,19 +162,21 @@ deployer account, and on **"Approve sign-in on another device"** click **Approve
 An expired or cancelled code stops the run before anything is created; just run `azd up` again.
 
 ```bash
-az login --tenant <tenant-id>
-azd auth login --tenant-id <tenant-id>
 cd MAF-OBO
-azd env new <name> --location <region> --subscription <subscription-id>
+pwsh ./scripts/Test-MafOboPrerequisites.ps1 -ToolsOnly   # 1. tools only, no sign-in yet; offers to install what's missing
+az login --tenant <tenant-id>                            # 2. two sign-ins, same account: az (Entra setup script) ...
+azd auth login --tenant-id <tenant-id>                   #    ... and azd (Azure resources)
+azd env new <name> --location <region> --subscription <subscription-id>   # 3. settings
+az account show --query '{tenant:tenantId,subscription:name}' -o table   #    check the tenant and subscription
 azd env set AGENT_NAME "<Agent-Name>"          # ≤ 20 characters, unique in the tenant
 # optional: azd env set AI_GATEWAY_TOOL_USERS <user-or-group-objectId>,...   (Azure tools for more people)
 # optional: azd env set ENABLE_AZURE_TOOLS false                              (no AI Gateway)
 # optional: azd env set ENABLE_TOOL_THREAT_PROTECTION false                   (no Defender/Purview licence for it)
 # optional: azd env set MCP_APPROVAL_TOOLS none                               (no approval-gated file creation)
 # optional: azd env set FOUNDRY_LOCATION eastus2 MODEL_NAME gpt-5.6-terra ...
-pwsh ./scripts/Test-MafOboPrerequisites.ps1    # offers to install missing tools; fix any other FAIL
+pwsh ./scripts/Test-MafOboPrerequisites.ps1    # 4. full check: roles, licences, quota; fix every FAIL
 pwsh ./scripts/Initialize-MafOboEntra.ps1 -WhatIf   # optional dry run of the Entra changes
-azd up
+azd up                                          # 5. deploy (1–3 more device-code sign-ins for the Agent 365 CLI)
 ```
 
 As Global Administrator you may see **one admin-consent page** in the browser for the Blueprint: sign in and
@@ -312,6 +315,61 @@ Open the agent in Copilot or Teams. The first message shows a sign-in card; sign
 | "List my Azure resource groups" | ARM MCP through AI Gateway, with your Azure RBAC |
 | "What is Azure AI Gateway? Use Microsoft Learn." | Learn through AI Gateway |
 | A prompt containing a test credit card number (after 5.2 has applied) | Purview DLP block |
+| "Save a text file named notes.txt in my OneDrive with the content: test" | Approval card: **Approve** creates the file, **Reject** creates nothing (unless `MCP_APPROVAL_TOOLS none`) |
+| "Create a resource group called test-rg" | Refused by the AI Gateway; nothing is created |
+
+### 6.1 Negative tests (optional): what you still see without Purview or telemetry
+
+These show what each Microsoft control sees when one integration is switched off. Each test switches one setting
+on the running agent (a new Container App revision in about a minute; no code change, no `azd up`) and switches it
+back afterwards. Run them one at a time, as a user who already uses the agent, in PowerShell (`pwsh` on macOS):
+
+```powershell
+$rg   = azd env get-value AZURE_RESOURCE_GROUP
+$app  = az containerapp list -g $rg --query "[0].name" -o tsv
+$fqdn = az containerapp show -g $rg -n $app --query properties.configuration.ingress.fqdn -o tsv
+Invoke-RestMethod "https://$fqdn/api/health"    # baseline: purview and a365_observability are True
+```
+
+**Test A: agent without Purview**
+
+```powershell
+az containerapp update -g $rg -n $app --set-env-vars ENABLE_PURVIEW=false
+Invoke-RestMethod "https://$fqdn/api/health"    # repeat until purview is False
+```
+
+In a **new chat**, send the test credit card prompt. It is **not** blocked: the agent answers. Then switch it back:
+
+```powershell
+az containerapp update -g $rg -n $app --set-env-vars ENABLE_PURVIEW=true
+```
+
+**Test B: agent without Agent 365 telemetry**
+
+```powershell
+az containerapp update -g $rg -n $app --set-env-vars ENABLE_A365_OBSERVABILITY=false
+Invoke-RestMethod "https://$fqdn/api/health"    # repeat until a365_observability is False
+```
+
+In a **new chat**, send "Who am I?", "Show my latest 3 emails" and the test credit card prompt. The chat works
+normally and the card prompt is still blocked. Then switch it back:
+
+```powershell
+az containerapp update -g $rg -n $app --set-env-vars ENABLE_A365_OBSERVABILITY=true
+Invoke-RestMethod "https://$fqdn/api/health"    # purview and a365_observability both True again
+```
+
+**What to check** in Defender XDR → Advanced hunting (`CloudAppEvents`, `EntraIdSignInEvents`) about 15–20 minutes
+later:
+
+| Records | Normal | Test A (no Purview) | Test B (no telemetry) |
+|---|---|---|---|
+| Agent turn, model and tool records (`InvokeAgent`, `InferenceCall`, `ExecuteToolBySDK`) | Yes | Yes | **No** |
+| Purview prompt and response records (`ConnectedAIAppInteraction`) | Yes | **No** | Yes |
+| DLP match (`DLPRuleMatch`) for the card prompt | Yes | **No** | Yes |
+| Copilot host record (`CopilotInteraction`), AI Gateway tool calls, Entra sign-ins | Yes | Yes | Yes |
+
+If you forget to switch a setting back, the next `azd provision` resets both to on (they're fixed in the template).
 
 ## 7. Operate
 

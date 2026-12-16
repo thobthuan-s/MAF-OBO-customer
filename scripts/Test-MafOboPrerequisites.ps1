@@ -20,9 +20,13 @@
     Install missing tools and PowerShell modules without asking (winget on Windows, Homebrew or Microsoft's install
     scripts on macOS/Linux, Install-Module -Scope CurrentUser for modules).
 
+.PARAMETER ToolsOnly
+    Install (or list) missing tools and check them, then stop: no sign-in, tenant or Azure checks. Run this first on a
+    fresh machine, before az login, then run the full check after signing in.
+
 .EXAMPLE
-    pwsh ./scripts/Test-MafOboPrerequisites.ps1
-    pwsh ./scripts/Test-MafOboPrerequisites.ps1 -Install
+    pwsh ./scripts/Test-MafOboPrerequisites.ps1 -ToolsOnly -Install   # fresh machine, before signing in
+    pwsh ./scripts/Test-MafOboPrerequisites.ps1                       # after az login, azd auth login, azd env new
 #>
 [CmdletBinding()]
 param(
@@ -30,7 +34,10 @@ param(
     [switch]$SkipA365Requirements,
 
     [Parameter(Mandatory = $false)]
-    [switch]$Install
+    [switch]$Install,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$ToolsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -182,6 +189,16 @@ else { Add-Result 'PowerShell module ExchangeOnlineManagement' 'WARN' 'missing; 
 if (-not (Get-Command az -ErrorAction SilentlyContinue) -or -not (Get-Command azd -ErrorAction SilentlyContinue)) {
     Write-Fail 'Install the missing tools, then run this check again (the tenant and Azure checks need az and azd).'
     exit 1
+}
+if ($ToolsOnly) {
+    $toolFailures = @($results | Where-Object Status -eq 'FAIL')
+    Write-Step "Tools: $($toolFailures.Count) failed"
+    if ($toolFailures.Count) {
+        Write-Fail 'Install the failed items above (or rerun with -Install), then run this again.'
+        exit 1
+    }
+    Write-Ok 'Tools ready. Next: az login, azd auth login, azd env new, then run this check again without -ToolsOnly.'
+    exit 0
 }
 
 # --- Account and target ----------------------------------------------------------------------------------------
