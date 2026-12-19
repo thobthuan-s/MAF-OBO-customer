@@ -398,64 +398,92 @@ CloudAppEvents
 Ingestion into the admin center, Defender and Purview is not immediate. Check the ACA log first: an `HTTP 200` there means
 Agent 365 accepted the batch.
 
-**5. Policy blocks: every refusal, one row each (scorecard rows 25 and 27, MCP 10).** When a control refuses a tool call
-or a prompt, the agent's own record keeps the refusal text in `ErrorMessage` (`policy_block_result` passes it to the model
-without changing the record). Run in **Defender advanced hunting**: the Sentinel data lake's `CloudAppEvents` doesn't carry
-these agent records.
+**5. Policy blocks on any agent, from both sides (scorecard rows 25 and 27, MCP 5, 6 and 10).** A refusal can be
+recorded in two places, and the query reads both:
+
+- **Gateway (server-side):** the Agent 365 tooling gateway writes `ExecuteToolByGateway` with `BlockAction`,
+  `BlockReason`, `BlockReasonCode` and `BlockDiagnostics` for every Defender real-time protection verdict. This is the
+  enforcement point's own record, so it covers **every client** of the gateway, whatever its code does. It also covers
+  Azure AI Gateway tool servers connected to Agent 365 (those rows carry the AI Gateway app `18550318…` as the agent).
+- **Agent (self-reported):** the agent's own `ExecuteToolBySDK` / `InvokeAgent` record keeps the refusal text in
+  `ErrorMessage` (`policy_block_result` passes it to the model without changing the record). This is the **only** record of
+  an AI Gateway allow/block-list refusal and of model-side blocks, and it gives the turn, conversation and user.
+
+Run in **Defender advanced hunting**: the Sentinel data lake's `CloudAppEvents` doesn't carry these agent records.
 
 ```kusto
-// Policy blocks on AI agents, one row per block, with the user recovered from the same turn.
+// Policy blocks on AI agents: enforcement-point records plus the agents' own records, one row per block.
 let lookback = 1d;
 let Turns = CloudAppEvents
     | where Timestamp > ago(lookback) and ActionType == "InvokeAgent"
     | extend R = parse_json(RawEventData)
     | where tostring(R.UserId) has "@"
     | summarize TurnUser = take_any(tostring(R.UserId)) by TraceId = tostring(R.TraceId);
-CloudAppEvents
-| where Timestamp > ago(lookback)
-| where ActionType in ("ExecuteToolBySDK", "InvokeAgent")
-| extend R = parse_json(RawEventData)
-| extend Err = tostring(R.ErrorMessage)
-| where isnotempty(Err)
-| extend BlockedBy = case(
-    Err has "is blocked by the gateway", "AI Gateway allow/block list",
-    Err has "blocked by the security evaluation service", "AI Gateway tool threat protection",
-    Err has "blocked by Microsoft Threat Detection policies", "Defender real-time protection (before the call)",
-    Err has "post-invocation security evaluation", "Defender real-time protection (result withheld)",
-    Err has "OpenAIContentFilterException", "Foundry content filter",
-    Err has "flagged for possible cybersecurity risk", "Model provider classifier",
-    "")
-| where isnotempty(BlockedBy)
-| extend AgentId = coalesce(tostring(R.AgentId), tostring(R.TargetAgentId)),
-         Agent = coalesce(tostring(R.AgentName), tostring(R.TargetAgentName)),
-         Tool = tostring(R.ToolName)
-// One block logs up to four rows (with and without the ToolExecutionException wrapper); keep one.
-| summarize BlockedAt = min(Timestamp), Agent = take_any(Agent),
-            Conversation = take_any(tostring(R.ConversationId)),
-            Clean = take_anyif(Err, Err !startswith "ToolExecutionException"), AnyErr = take_any(Err)
-    by TraceId = tostring(R.TraceId), AgentId, Tool, BlockedBy
-| join kind=leftouter Turns on TraceId
-| project BlockedAt, BlockedBy, User = TurnUser, Agent, AgentId, Tool, Conversation, TraceId,
-          Message = substring(coalesce(Clean, AnyErr), 0, 300)
+let Gateway = CloudAppEvents
+    | where Timestamp > ago(lookback) and ActionType == "ExecuteToolByGateway"
+    | extend R = parse_json(RawEventData)
+    | where isnotempty(tostring(R.BlockAction))
+    | project BlockedAt = Timestamp, Source = "Gateway (server-side)",
+              BlockedBy = iff(tostring(R.BlockAction) == "true", "Defender real-time protection: blocked",
+                              "Defender real-time protection: detected, allowed"),
+              User = tostring(R.UserId), Agent = coalesce(tostring(R.AgentName), tostring(R.AgentId)), AgentId = tostring(R.AgentId),
+              Tool = tostring(R.ToolName), Server = tostring(R.ToolServerName), Conversation = tostring(R.ConversationId),
+              TraceId = tostring(R.TraceId), Message = strcat(tostring(R.BlockReason), " · ", tostring(R.BlockDiagnostics));
+let AgentSide = CloudAppEvents
+    | where Timestamp > ago(lookback) and ActionType in ("ExecuteToolBySDK", "InvokeAgent")
+    | extend R = parse_json(RawEventData)
+    | extend Err = tostring(R.ErrorMessage)
+    | where isnotempty(Err)
+    | extend BlockedBy = case(
+        Err has "is blocked by the gateway", "AI Gateway allow/block list",
+        Err has "blocked by the security evaluation service", "AI Gateway tool threat protection",
+        Err has "blocked by Microsoft Threat Detection policies", "Defender real-time protection: blocked",
+        Err has "post-invocation security evaluation", "Defender real-time protection: result withheld",
+        Err has "OpenAIContentFilterException" or Err has "content management policy"
+            or Err has "content filter being triggered" or Err contains "\"blocked\": true", "Model content filter",
+        Err has "flagged for possible cybersecurity risk", "Model provider classifier",
+        "")
+    | where isnotempty(BlockedBy)
+    // One block logs up to four rows (with and without the ToolExecutionException wrapper); keep one.
+    | summarize BlockedAt = min(Timestamp), Agent = take_any(coalesce(tostring(R.AgentName), tostring(R.TargetAgentName))),
+                Server = take_any(tostring(R.ServerAddress)), Conversation = take_any(tostring(R.ConversationId)),
+                Clean = take_anyif(Err, Err !startswith "ToolExecutionException"), AnyErr = take_any(Err)
+        by TraceId = tostring(R.TraceId), AgentId = coalesce(tostring(R.AgentId), tostring(R.TargetAgentId)),
+           Tool = tostring(R.ToolName), BlockedBy
+    // Tool records carry only the agent identity; the turn's InvokeAgent record carries the user.
+    | join kind=leftouter Turns on TraceId
+    | project BlockedAt, Source = "Agent (self-reported)", BlockedBy, User = TurnUser, Agent, AgentId, Tool, Server,
+              Conversation, TraceId, Message = coalesce(Clean, AnyErr);
+union Gateway, AgentSide
+| extend Message = substring(Message, 0, 300)
 | order by BlockedAt desc
 ```
 
-Checked against MAF-OBO over 14 days (to 19 Dec 2026): 32 blocks of all six kinds, and the user recovered for every one
-(tool records carry only the agent identity; the turn's `InvokeAgent` record carries the user). For a Defender custom
-detection, keep `BlockedAt` as `Timestamp`, add `ReportId`, and alert on a count per user and agent (repeated denials).
+Checked over 30 days (to 19 Dec 2026) in our demo tenant: 35 gateway rows on 5 agents (MAF-OBO, LOA-Hosted, the AI
+Gateway path and two others; 31 blocked, 4 detected but allowed) and 51 agent-side blocks on 7 agents (MAF-OBO, LOA-OBO
+and Foundry agents), with the user on all but 2. A Defender real-time protection block usually appears on **both** sides
+(6 of 7 on MAF-OBO); the gateway and agent rows don't share a TraceId, so match them on tool and time if you need one
+row. For a Defender custom detection, keep `BlockedAt` as `Timestamp`, add `ReportId`, and alert on a count per user
+and agent (repeated denials).
 
-It doesn't see every kind of block:
+What it still doesn't see:
 
 | Not in this query | Why | Where to look instead |
 |---|---|---|
-| Tools not on a gateway allowList | Hidden from `tools/list`, so the agent never calls them | AI Gateway → tool server allow list |
-| Agent 365 per-tool disable / server Block | Not reproduced on MAF-OBO yet (expected `ToolNotAvailable` / `AccessBlockedByGateway`) | Add the text to `case()` once seen |
+| AI Gateway allow/block-list refusals by **other clients** | The AI Gateway doesn't write them to `CloudAppEvents`; only the calling agent's own record has them | AI Gateway telemetry (Application Insights); export it to the Sentinel workspace |
+| Tools not on a gateway allowList | Hidden from `tools/list`, so nobody calls them | AI Gateway → tool server allow list |
+| Copilot Studio connector blocks | Its records say only `HTTP status code 403 (Forbidden)`, the same as a missing role | Defender alerts for the agent; the connector's own logs |
+| Agent 365 per-tool disable / server Block | Not reproduced yet (expected `ToolNotAvailable` / `AccessBlockedByGateway`) | Add the text to `case()` once seen |
 | Purview DLP | The middleware blocks before the model; nothing reaches these records | Purview Activity explorer, DLP alerts |
 | Agent identity blocked or disabled | No token, so no turn | Entra sign-in logs (`AADSTS7000112`) |
+| A blocked action done another way (workaround, direct API) | Nothing is refused, so nothing to find | The resource's own audit: Azure Activity Log, Microsoft 365 audit |
 | Rate limits and ordinary failures (`429`, `400`, response too large) | Not policy refusals | `ErrorMessage` without the markers |
-| Agents that send no telemetry | No `ExecuteToolBySDK` / `InvokeAgent` records at all | `ExecuteToolByGateway` for governed paths only |
 
-The marker texts match `POLICY_BLOCK_MARKERS` in `tools/mcp_servers.py`. Change both together.
+For the prompt behind a block, open the turn in Purview Activity explorer (DSPM for AI): it holds the prompt and response
+text. For a code-first agent like this one, Purview receives them from the agent's own middleware, so it is
+self-reported too.
+
+The agent-side marker texts match `POLICY_BLOCK_MARKERS` in `tools/mcp_servers.py`. Change both together.
 
 ## Validated so far (5 Dec 2026, local, no tenant changes)
 
