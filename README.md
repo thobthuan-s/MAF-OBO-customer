@@ -398,6 +398,65 @@ CloudAppEvents
 Ingestion into the admin center, Defender and Purview is not immediate. Check the ACA log first: an `HTTP 200` there means
 Agent 365 accepted the batch.
 
+**5. Policy blocks: every refusal, one row each (scorecard rows 25 and 27, MCP 10).** When a control refuses a tool call
+or a prompt, the agent's own record keeps the refusal text in `ErrorMessage` (`policy_block_result` passes it to the model
+without changing the record). Run in **Defender advanced hunting**: the Sentinel data lake's `CloudAppEvents` doesn't carry
+these agent records.
+
+```kusto
+// Policy blocks on AI agents, one row per block, with the user recovered from the same turn.
+let lookback = 1d;
+let Turns = CloudAppEvents
+    | where Timestamp > ago(lookback) and ActionType == "InvokeAgent"
+    | extend R = parse_json(RawEventData)
+    | where tostring(R.UserId) has "@"
+    | summarize TurnUser = take_any(tostring(R.UserId)) by TraceId = tostring(R.TraceId);
+CloudAppEvents
+| where Timestamp > ago(lookback)
+| where ActionType in ("ExecuteToolBySDK", "InvokeAgent")
+| extend R = parse_json(RawEventData)
+| extend Err = tostring(R.ErrorMessage)
+| where isnotempty(Err)
+| extend BlockedBy = case(
+    Err has "is blocked by the gateway", "AI Gateway allow/block list",
+    Err has "blocked by the security evaluation service", "AI Gateway tool threat protection",
+    Err has "blocked by Microsoft Threat Detection policies", "Defender real-time protection (before the call)",
+    Err has "post-invocation security evaluation", "Defender real-time protection (result withheld)",
+    Err has "OpenAIContentFilterException", "Foundry content filter",
+    Err has "flagged for possible cybersecurity risk", "Model provider classifier",
+    "")
+| where isnotempty(BlockedBy)
+| extend AgentId = coalesce(tostring(R.AgentId), tostring(R.TargetAgentId)),
+         Agent = coalesce(tostring(R.AgentName), tostring(R.TargetAgentName)),
+         Tool = tostring(R.ToolName)
+// One block logs up to four rows (with and without the ToolExecutionException wrapper); keep one.
+| summarize BlockedAt = min(Timestamp), Agent = take_any(Agent),
+            Conversation = take_any(tostring(R.ConversationId)),
+            Clean = take_anyif(Err, Err !startswith "ToolExecutionException"), AnyErr = take_any(Err)
+    by TraceId = tostring(R.TraceId), AgentId, Tool, BlockedBy
+| join kind=leftouter Turns on TraceId
+| project BlockedAt, BlockedBy, User = TurnUser, Agent, AgentId, Tool, Conversation, TraceId,
+          Message = substring(coalesce(Clean, AnyErr), 0, 300)
+| order by BlockedAt desc
+```
+
+Checked against MAF-OBO over 14 days (to 19 Dec 2026): 32 blocks of all six kinds, and the user recovered for every one
+(tool records carry only the agent identity; the turn's `InvokeAgent` record carries the user). For a Defender custom
+detection, keep `BlockedAt` as `Timestamp`, add `ReportId`, and alert on a count per user and agent (repeated denials).
+
+It doesn't see every kind of block:
+
+| Not in this query | Why | Where to look instead |
+|---|---|---|
+| Tools not on a gateway allowList | Hidden from `tools/list`, so the agent never calls them | AI Gateway → tool server allow list |
+| Agent 365 per-tool disable / server Block | Not reproduced on MAF-OBO yet (expected `ToolNotAvailable` / `AccessBlockedByGateway`) | Add the text to `case()` once seen |
+| Purview DLP | The middleware blocks before the model; nothing reaches these records | Purview Activity explorer, DLP alerts |
+| Agent identity blocked or disabled | No token, so no turn | Entra sign-in logs (`AADSTS7000112`) |
+| Rate limits and ordinary failures (`429`, `400`, response too large) | Not policy refusals | `ErrorMessage` without the markers |
+| Agents that send no telemetry | No `ExecuteToolBySDK` / `InvokeAgent` records at all | `ExecuteToolByGateway` for governed paths only |
+
+The marker texts match `POLICY_BLOCK_MARKERS` in `tools/mcp_servers.py`. Change both together.
+
 ## Validated so far (5 Dec 2026, local, no tenant changes)
 
 | Check | Result |
