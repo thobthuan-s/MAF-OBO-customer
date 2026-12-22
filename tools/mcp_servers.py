@@ -238,23 +238,67 @@ def tool_fingerprint(function: Any) -> str:
     OWASP MCP03); compare fingerprints over time in the logs.
     """
 
-    definition = {
+    return _fingerprint(_tool_definition(function))
+
+
+def _tool_definition(function: Any) -> dict[str, Any]:
+    return {
         "name": (function.additional_properties or {}).get("_mcp_remote_name", function.name),
         "description": function.description or "",
         "inputSchema": function.parameters(),
     }
+
+
+def _fingerprint(definition: dict[str, Any]) -> str:
     canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _definition_changes(old: dict[str, Any], new: dict[str, Any]) -> str:
+    changes = [f"{key} changed" for key in ("name", "description") if old[key] != new[key]]
+    old_schema, new_schema = old["inputSchema"] or {}, new["inputSchema"] or {}
+    schema_changes = []
+    old_required, new_required = sorted(old_schema.get("required", [])), sorted(new_schema.get("required", []))
+    if old_required != new_required:
+        schema_changes.append(f"required {old_required} -> {new_required}")
+    old_params, new_params = set(old_schema.get("properties", {})), set(new_schema.get("properties", {}))
+    if added := sorted(new_params - old_params):
+        schema_changes.append(f"parameters added {added}")
+    if removed := sorted(old_params - new_params):
+        schema_changes.append(f"parameters removed {removed}")
+    if old_schema != new_schema and not schema_changes:
+        # e.g. a parameter description, the usual place for a poisoned instruction
+        schema_changes.append("input schema changed")
+    return "; ".join(changes + schema_changes)
+
+
+# Last definition seen per (server, tool) in this replica; a restart starts a new baseline.
+_seen_definitions: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
 
 
 def log_tool_fingerprints(server_name: str, functions: Iterable[Any]) -> None:
     # Detection only: a fingerprint that can't be computed is logged and never stops the server from connecting.
     for function in functions:
         try:
-            fingerprint = tool_fingerprint(function)
+            definition = _tool_definition(function)
+            fingerprint = _fingerprint(definition)
         except Exception as exc:  # noqa: BLE001
-            fingerprint = f"error:{type(exc).__name__}"
+            definition, fingerprint = None, f"error:{type(exc).__name__}"
         logger.info("mcp_tool_fingerprint server=%s tool=%s sha256=%s", server_name, function.name, fingerprint)
+        if definition is None:
+            continue
+        key = (server_name, function.name)
+        previous = _seen_definitions.get(key)
+        if previous and previous[0] != fingerprint:
+            logger.warning(
+                "mcp_tool_drift server=%s tool=%s old=%s new=%s changes=%s",
+                server_name,
+                function.name,
+                previous[0],
+                fingerprint,
+                _definition_changes(previous[1], definition),
+            )
+        _seen_definitions[key] = (fingerprint, definition)
 
 
 @function_middleware

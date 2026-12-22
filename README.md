@@ -419,6 +419,16 @@ ContainerAppConsoleLogs_CL
 ```
 
 Drift detection cannot catch a tool that is already poisoned the first time it is seen.
+
+When a replica sees a tool's hash change, it also logs one `WARNING` line with what changed, so a drift stands out in the
+live log stream:
+
+```text
+mcp_tool_drift server=aigw_drift tool=drift_get_weather old=<sha256> new=<sha256> changes=required ['city'] -> ['city', 'units']; parameters added ['units']
+```
+
+The previous definition is kept in memory per replica, so a restart or a new replica starts a new baseline; the query
+above covers every replica.
 Extra AI Gateway tool servers can be added for tests with `AI_GATEWAY_EXTRA_MCP_SERVERS=name=<url>|tool1,tool2;...`.
 
 ## Validated so far (5 Dec 2026, local, no tenant changes)
