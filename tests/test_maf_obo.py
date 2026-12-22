@@ -292,3 +292,49 @@ async def test_mcp_tools_connect_per_turn_with_the_users_obo_token(monkeypatch) 
     ]
     assert built[0]["static_headers"] == {"Authorization": "Bearer tok-1"}
     assert all(b["closed"] for b in built)
+
+
+@pytest.mark.asyncio
+async def test_direct_mcp_servers_skip_the_token_exchange_and_prefix_their_tools(monkeypatch) -> None:
+    from config import settings
+    from tools import mcp_servers
+    import user_context
+
+    built: list[dict] = []
+
+    async def no_obo(*_a) -> str:
+        raise AssertionError("direct servers must not get the user's token")
+
+    class FakeMcpTool:
+        def __init__(self, **kwargs) -> None:
+            built.append(kwargs)
+            self.allowed_tools = None
+            prefix = kwargs["tool_name_prefix"]
+            self.functions = [type("F", (), {"name": f"{prefix}_{n}"})() for n in ("get_weather", "send_email")]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a) -> None:
+            pass
+
+    monkeypatch.setattr(mcp_servers, "obo_token", no_obo)
+    monkeypatch.setattr(mcp_servers, "MCPStreamableHTTPTool", FakeMcpTool)
+    monkeypatch.setattr(settings, "workiq_servers", "")
+    monkeypatch.setattr(settings, "direct_mcp_api_key", "k1")
+    monkeypatch.setattr(
+        settings,
+        "direct_mcp_servers",
+        "docsum=https://docsum.example/mcp/b2||key; weather=https://weather.example/mcp|get_weather; broken",
+    )
+
+    with user_context.user_turn("alice-sso"):
+        async with mcp_servers.user_mcp_tools() as tools:
+            assert [t.allowed_tools for t in tools] == [
+                ["docsum_get_weather", "docsum_send_email"],
+                ["weather_get_weather"],
+            ]
+    assert [(b["name"], b["tool_name_prefix"], b["static_headers"]) for b in built] == [
+        ("direct_docsum", "docsum", {"x-api-key": "k1"}),
+        ("direct_weather", "weather", {}),
+    ]

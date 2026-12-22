@@ -65,6 +65,8 @@ class McpServer:
     headers: dict[str, str] = field(default_factory=dict, hash=False, compare=False)
     # Ask for JSON responses only (see json_only_accept).
     json_only: bool = False
+    # Prepended to every tool name ("docsum" -> docsum_send_email); None keeps the server's names.
+    tool_prefix: str | None = None
 
 
 def _split(value: str) -> list[str]:
@@ -172,6 +174,38 @@ def ai_gateway_servers() -> list[McpServer]:
         for name, url, allowed in configured
         if url
     ]
+
+
+def direct_servers() -> list[McpServer]:
+    """``DIRECT_MCP_SERVERS``: MCP servers called directly, with no gateway in between and no user token."""
+
+    servers = []
+    for entry in filter(None, (part.strip() for part in settings.direct_mcp_servers.split(";"))):
+        name, sep, rest = entry.partition("=")
+        name, fields = name.strip(), [field.strip() for field in rest.split("|")]
+        if not sep or not name or not fields[0]:
+            logger.warning("DIRECT_MCP_SERVERS: ignoring %r (expected name=url[|tool,tool][|key])", entry)
+            continue
+        url, tools = fields[0], (fields[1] if len(fields) > 1 else "") or ALL_TOOLS
+        keyed = len(fields) > 2 and fields[2] == "key"
+        headers = (
+            {settings.direct_mcp_api_key_header: settings.direct_mcp_api_key}
+            if keyed and settings.direct_mcp_api_key
+            else {}
+        )
+        if keyed and not headers:
+            logger.warning("DIRECT_MCP_SERVERS: %s wants a key but DIRECT_MCP_API_KEY is empty", name)
+        servers.append(
+            McpServer(
+                name=f"direct_{name}",
+                url=url,
+                scope="",
+                allowed=ALL_TOOLS if tools == ALL_TOOLS else frozenset(f"{name}_{tool}" for tool in _split(tools)),
+                headers=headers,
+                tool_prefix=name,
+            )
+        )
+    return servers
 
 
 def _words(tool_name: str) -> list[str]:
@@ -299,7 +333,7 @@ async def user_mcp_tools(turn_context: Any = None) -> AsyncIterator[list[MCPStre
         yield []
         return
     async with AsyncExitStack() as stack:
-        servers = [*await workiq_servers_for_turn(assertion, turn_context), *ai_gateway_servers()]
+        servers = [*await workiq_servers_for_turn(assertion, turn_context), *ai_gateway_servers(), *direct_servers()]
         # Servers connect concurrently (the token exchange and the MCP handshake each take a few seconds), so a turn
         # waits for the slowest server rather than the sum of all of them. Each MCP tool opens and closes its session on
         # its own lifecycle task, so it's safe to enter it here and close it from the stack later.
@@ -312,8 +346,9 @@ async def _connect(server: McpServer, assertion: str, stack: AsyncExitStack) -> 
 
     started = time.monotonic()
     try:
-        token = await obo_token(assertion, server.scope)
-        headers = {**server.headers, "Authorization": f"Bearer {token}"}
+        headers = dict(server.headers)
+        if server.scope:  # direct servers have no scope: they never see the user's token
+            headers["Authorization"] = f"Bearer {await obo_token(assertion, server.scope)}"
         transport: dict[str, Any] = {"static_headers": headers}
         if server.json_only:
             # Our own client so a request hook can set Accept after the MCP client's headers.
@@ -324,6 +359,8 @@ async def _connect(server: McpServer, assertion: str, stack: AsyncExitStack) -> 
             )
             stack.push_async_callback(client.aclose)
             transport = {"http_client": client}
+        if server.tool_prefix:
+            transport["tool_name_prefix"] = server.tool_prefix
         if gate := approval_mode():
             transport["approval_mode"] = gate
         tool = MCPStreamableHTTPTool(
