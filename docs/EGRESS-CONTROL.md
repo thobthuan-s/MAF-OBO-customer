@@ -101,6 +101,19 @@ az policy assignment create -n deny-aca-env-without-vnet --scope $(az group show
 
 Then create the app in the new environment with the same image, identity and settings as the baseline.
 
+Switch the agent between the two apps (same manifest; the bot's messaging endpoint decides which app answers):
+
+```powershell
+$a = @{ BotResourceGroup = '<bot-rg>'; BotName = '<bot>'; BaselineApp = '<rg>/<app>'; EgressApp = '<rg>/<app>-egress'
+        FirewallResourceGroup = 'rg-mafobo-egress-net-sea'; FirewallName = 'afw-mafobo-egress' }
+./scripts/Switch-MafOboTarget.ps1 -Target Status @a     # where it points now
+./scripts/Switch-MafOboTarget.ps1 -Target Egress @a     # demo the firewall
+./scripts/Switch-MafOboTarget.ps1 -Target Baseline @a   # back to normal
+```
+
+It checks the target's `/api/health` first and warns if the firewall isn't deployed. Everyone using the agent switches
+together; start a new chat after switching.
+
 Cost (Southeast Asia, retail): Firewall Basic $0.395/hour (about $288/month) plus $0.065/GB and two public IPs. The
 environment, VNet, route table and policy add nothing. For demos, delete only the firewall and its public IPs afterwards
 (`az network firewall delete`, `az network public-ip delete`); redeploy `firewall.bicep` before the next demo.
