@@ -114,6 +114,20 @@ $a = @{ BotResourceGroup = '<bot-rg>'; BotName = '<bot>'; BaselineApp = '<rg>/<a
 It checks the target's `/api/health` first and warns if the firewall isn't deployed. Everyone using the agent switches
 together; start a new chat after switching.
 
+**Or run the controlled app as a second agent** next to the baseline, so both are visible in Copilot at once
+(separate Blueprint, Agent Identity and bot, so Defender and Agent 365 show it as its own agent):
+
+1. A new azd environment for the Entra side only: `azd env new <env>`, then `azd env set AGENT_NAME <name>`,
+   `ENABLE_AZURE_TOOLS false` (reuse the existing AI Gateway), `MODEL_CAPACITY 0` (no Foundry is created) and a new
+   `AZURE_RESOURCE_GROUP` for its managed identity. Run `pwsh ./scripts/Initialize-MafOboEntra.ps1` with its output
+   going to the terminal or a file (piping through `grep` hides the a365 device-code prompt).
+2. `infra/egress/bot.bicep` in the app resource group: bot for the new Bot app, pointing at the egress app.
+3. The new managed identity gets AcrPull and *Cognitive Services OpenAI User*; the new Agent Identity gets a delegated
+   grant for `Data.All` on Azure AI Gateway; the egress app switches to the new identity and the new
+   `BLUEPRINT_APP_ID`, `AGENT_IDENTITY_APP_ID`, `CONNECTIONS__…CLIENTID`, `…FEDERATEDCLIENTID` and SSO connection name.
+4. `azd env set BOT_DOMAIN <egress-app-host>` and `pwsh ./scripts/New-MafOboTeamsPackage.ps1`; upload the package in the
+   Microsoft 365 admin center.
+
 Cost (Southeast Asia, retail): Firewall Basic $0.395/hour (about $288/month) plus $0.065/GB and two public IPs. The
 environment, VNet, route table and policy add nothing. For demos, delete only the firewall and its public IPs afterwards
 (`az network firewall delete`, `az network public-ip delete`); redeploy `firewall.bicep` before the next demo.
