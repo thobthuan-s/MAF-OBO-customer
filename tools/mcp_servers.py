@@ -18,6 +18,7 @@ Tools are built per turn: a bearer token belongs to one user, so a connection is
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -158,12 +159,27 @@ def _allowlist(value: str) -> frozenset[str] | str:
     return ALL_TOOLS if value.strip() == ALL_TOOLS else frozenset(_split(value))
 
 
+def _extra_gateway_servers(value: str) -> list[tuple[str, str, str]]:
+    """``AI_GATEWAY_EXTRA_MCP_SERVERS`` entries as (name, url, allowed tools)."""
+
+    servers = []
+    for entry in filter(None, (part.strip() for part in value.split(";"))):
+        name, sep, rest = entry.partition("=")
+        if not sep or not name.strip() or not rest.strip():
+            logger.warning("AI_GATEWAY_EXTRA_MCP_SERVERS: ignoring %r (expected name=url or name=url|tool,tool)", entry)
+            continue
+        url, _, allowed = rest.partition("|")
+        servers.append((f"aigw_{name.strip()}", url.strip(), allowed.strip() or ALL_TOOLS))
+    return servers
+
+
 def ai_gateway_servers() -> list[McpServer]:
     """Azure AI Gateway tool servers that have an endpoint URL configured."""
 
     configured = [
         ("aigw_learn", settings.ai_gateway_learn_mcp_url, settings.ai_gateway_learn_allowed_tools),
         ("aigw_arm", settings.ai_gateway_arm_mcp_url, settings.ai_gateway_arm_allowed_tools),
+        *_extra_gateway_servers(settings.ai_gateway_extra_mcp_servers),
     ]
     return [
         McpServer(
@@ -213,6 +229,32 @@ def select_tools(server: McpServer, advertised: Iterable[str]) -> list[str]:
         return server.allowed == ALL_TOOLS or name in server.allowed
 
     return [name for name in advertised if name in writes or allowed(name)]
+
+
+def tool_fingerprint(function: Any) -> str:
+    """SHA-256 of the tool definition the model reads: name, description and input schema, as canonical JSON.
+
+    A changed fingerprint for the same server and tool means the server changed what it tells the model (a rug pull,
+    OWASP MCP03); compare fingerprints over time in the logs.
+    """
+
+    definition = {
+        "name": (function.additional_properties or {}).get("_mcp_remote_name", function.name),
+        "description": function.description or "",
+        "inputSchema": function.parameters(),
+    }
+    canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def log_tool_fingerprints(server_name: str, functions: Iterable[Any]) -> None:
+    # Detection only: a fingerprint that can't be computed is logged and never stops the server from connecting.
+    for function in functions:
+        try:
+            fingerprint = tool_fingerprint(function)
+        except Exception as exc:  # noqa: BLE001
+            fingerprint = f"error:{type(exc).__name__}"
+        logger.info("mcp_tool_fingerprint server=%s tool=%s sha256=%s", server_name, function.name, fingerprint)
 
 
 @function_middleware
@@ -341,6 +383,7 @@ async def _connect(server: McpServer, assertion: str, stack: AsyncExitStack) -> 
             raise
         advertised = [function.name for function in tool.functions]
         tool.allowed_tools = select_tools(server, advertised)
+        log_tool_fingerprints(server.name, [f for f in tool.functions if f.name in tool.allowed_tools])
         logger.info(
             "MCP %s: exposed %s; hidden %s; approval required %s (%.1fs)",
             server.name,

@@ -398,6 +398,29 @@ CloudAppEvents
 Ingestion into the admin center, Defender and Purview is not immediate. Check the ACA log first: an `HTTP 200` there means
 Agent 365 accepted the batch.
 
+### 10. MCP tool drift detection (OWASP MCP03, detection only)
+
+Each time MAF-OBO connects to an MCP server, it logs one line per exposed tool:
+
+```text
+mcp_tool_fingerprint server=<server> tool=<remote name> sha256=<hash of name + description + inputSchema>
+```
+
+Nothing is blocked. A tool whose hash changes between turns, whether through a rug pull or a poisoned description or schema, shows up here:
+
+```kusto
+ContainerAppConsoleLogs_CL
+| where ContainerAppName_s == "maf-obo" and TimeGenerated > ago(1d)
+| where Log_s has "mcp_tool_fingerprint"
+| extend ServerName = extract(@"server=(\S+)", 1, Log_s), ToolName = extract(@"tool=(\S+)", 1, Log_s), SchemaHash = extract(@"sha256=(\w+)", 1, Log_s)
+| where isnotempty(ServerName) and isnotempty(SchemaHash)
+| summarize DistinctHashes = dcount(SchemaHash), Hashes = make_set(SchemaHash, 10), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by ServerName, ToolName
+| where DistinctHashes > 1
+```
+
+Drift detection cannot catch a tool that is already poisoned the first time it is seen.
+Extra AI Gateway tool servers can be added for tests with `AI_GATEWAY_EXTRA_MCP_SERVERS=name=<url>|tool1,tool2;...`.
+
 ## Validated so far (5 Dec 2026, local, no tenant changes)
 
 | Check | Result |

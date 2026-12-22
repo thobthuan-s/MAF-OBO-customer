@@ -103,6 +103,8 @@ class Settings(BaseSettings):
     # "*" = every tool the gateway publishes for that server; otherwise exact names (comma separated).
     ai_gateway_learn_allowed_tools: str = "*"
     ai_gateway_arm_allowed_tools: str = "arm_execute_query,arm_validate_query,arm_get_resource"
+    # More AI Gateway tool servers, ";"-separated "name=url" or "name=url|tool,tool" (no "|" = every published tool).
+    ai_gateway_extra_mcp_servers: str = ""
     # Send Accept: application/json to the AI Gateway. With the MCP default (JSON or event stream) the gateway fails
     # tool calls whose upstream streams (Learn, DeepWiki, ARM MCP); with JSON only it converts them. false = MCP default.
     ai_gateway_json_only: bool = True
