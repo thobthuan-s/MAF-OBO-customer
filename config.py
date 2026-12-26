@@ -105,6 +105,13 @@ class Settings(BaseSettings):
     ai_gateway_arm_allowed_tools: str = "arm_execute_query,arm_validate_query,arm_get_resource"
     # More AI Gateway tool servers, ";"-separated "name=url" or "name=url|tool,tool" (no "|" = every published tool).
     ai_gateway_extra_mcp_servers: str = ""
+
+    # --- MCP servers called directly, without any gateway (test servers; no threat protection, no user token) ---
+    # ";"-separated "name=url[|tool,tool][|key]". The name prefixes every tool ("docsum" -> docsum_send_email);
+    # tools default to all; "key" sends DIRECT_MCP_API_KEY in the DIRECT_MCP_API_KEY_HEADER header.
+    direct_mcp_servers: str = ""
+    direct_mcp_api_key: str = ""
+    direct_mcp_api_key_header: str = "x-api-key"
     # Send Accept: application/json to the AI Gateway. With the MCP default (JSON or event stream) the gateway fails
     # tool calls whose upstream streams (Learn, DeepWiki, ARM MCP); with JSON only it converts them. false = MCP default.
     ai_gateway_json_only: bool = True

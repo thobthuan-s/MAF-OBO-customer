@@ -279,6 +279,9 @@ server is a plain MCP backend (`https://learn.microsoft.com/api/mcp`, `https://m
       the tool is on the allowList; to drop the tripwire, remove it from both lists and from `AI_GATEWAY_ARM_ALLOWED_TOOLS`
 - [ ] Both servers: AI Gateway → Policies → **Agent 365 tool threat protection** before and after invocation (already on in the demo)
 - [ ] Container App settings: `AI_GATEWAY_LEARN_MCP_URL`, `AI_GATEWAY_ARM_MCP_URL` (server → Overview → **Endpoint URL**)
+- [ ] Optional, tests only: `DIRECT_MCP_SERVERS="name=url[|tool,tool][|key]"` connects MCP servers **without** any gateway
+      (no threat protection, no user token; the name prefixes each tool). `key` sends `DIRECT_MCP_API_KEY` (store it as a
+      Container App secret) in `DIRECT_MCP_API_KEY_HEADER` (default `x-api-key`)
 
 ### 5. Purview
 
