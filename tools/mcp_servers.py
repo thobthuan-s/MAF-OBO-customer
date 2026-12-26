@@ -18,6 +18,7 @@ Tools are built per turn: a bearer token belongs to one user, so a connection is
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -158,12 +159,27 @@ def _allowlist(value: str) -> frozenset[str] | str:
     return ALL_TOOLS if value.strip() == ALL_TOOLS else frozenset(_split(value))
 
 
+def _extra_gateway_servers(value: str) -> list[tuple[str, str, str]]:
+    """``AI_GATEWAY_EXTRA_MCP_SERVERS`` entries as (name, url, allowed tools)."""
+
+    servers = []
+    for entry in filter(None, (part.strip() for part in value.split(";"))):
+        name, sep, rest = entry.partition("=")
+        if not sep or not name.strip() or not rest.strip():
+            logger.warning("AI_GATEWAY_EXTRA_MCP_SERVERS: ignoring %r (expected name=url or name=url|tool,tool)", entry)
+            continue
+        url, _, allowed = rest.partition("|")
+        servers.append((f"aigw_{name.strip()}", url.strip(), allowed.strip() or ALL_TOOLS))
+    return servers
+
+
 def ai_gateway_servers() -> list[McpServer]:
     """Azure AI Gateway tool servers that have an endpoint URL configured."""
 
     configured = [
         ("aigw_learn", settings.ai_gateway_learn_mcp_url, settings.ai_gateway_learn_allowed_tools),
         ("aigw_arm", settings.ai_gateway_arm_mcp_url, settings.ai_gateway_arm_allowed_tools),
+        *_extra_gateway_servers(settings.ai_gateway_extra_mcp_servers),
     ]
     return [
         McpServer(
@@ -213,6 +229,76 @@ def select_tools(server: McpServer, advertised: Iterable[str]) -> list[str]:
         return server.allowed == ALL_TOOLS or name in server.allowed
 
     return [name for name in advertised if name in writes or allowed(name)]
+
+
+def tool_fingerprint(function: Any) -> str:
+    """SHA-256 of the tool definition the model reads: name, description and input schema, as canonical JSON.
+
+    A changed fingerprint for the same server and tool means the server changed what it tells the model (a rug pull,
+    OWASP MCP03); compare fingerprints over time in the logs.
+    """
+
+    return _fingerprint(_tool_definition(function))
+
+
+def _tool_definition(function: Any) -> dict[str, Any]:
+    return {
+        "name": (function.additional_properties or {}).get("_mcp_remote_name", function.name),
+        "description": function.description or "",
+        "inputSchema": function.parameters(),
+    }
+
+
+def _fingerprint(definition: dict[str, Any]) -> str:
+    canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _definition_changes(old: dict[str, Any], new: dict[str, Any]) -> str:
+    changes = [f"{key} changed" for key in ("name", "description") if old[key] != new[key]]
+    old_schema, new_schema = old["inputSchema"] or {}, new["inputSchema"] or {}
+    schema_changes = []
+    old_required, new_required = sorted(old_schema.get("required", [])), sorted(new_schema.get("required", []))
+    if old_required != new_required:
+        schema_changes.append(f"required {old_required} -> {new_required}")
+    old_params, new_params = set(old_schema.get("properties", {})), set(new_schema.get("properties", {}))
+    if added := sorted(new_params - old_params):
+        schema_changes.append(f"parameters added {added}")
+    if removed := sorted(old_params - new_params):
+        schema_changes.append(f"parameters removed {removed}")
+    if old_schema != new_schema and not schema_changes:
+        # e.g. a parameter description, the usual place for a poisoned instruction
+        schema_changes.append("input schema changed")
+    return "; ".join(changes + schema_changes)
+
+
+# Last definition seen per (server, tool) in this replica; a restart starts a new baseline.
+_seen_definitions: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+
+
+def log_tool_fingerprints(server_name: str, functions: Iterable[Any]) -> None:
+    # Detection only: a fingerprint that can't be computed is logged and never stops the server from connecting.
+    for function in functions:
+        try:
+            definition = _tool_definition(function)
+            fingerprint = _fingerprint(definition)
+        except Exception as exc:  # noqa: BLE001
+            definition, fingerprint = None, f"error:{type(exc).__name__}"
+        logger.info("mcp_tool_fingerprint server=%s tool=%s sha256=%s", server_name, function.name, fingerprint)
+        if definition is None:
+            continue
+        key = (server_name, function.name)
+        previous = _seen_definitions.get(key)
+        if previous and previous[0] != fingerprint:
+            logger.warning(
+                "mcp_tool_drift server=%s tool=%s old=%s new=%s changes=%s",
+                server_name,
+                function.name,
+                previous[0],
+                fingerprint,
+                _definition_changes(previous[1], definition),
+            )
+        _seen_definitions[key] = (fingerprint, definition)
 
 
 @function_middleware
@@ -341,6 +427,7 @@ async def _connect(server: McpServer, assertion: str, stack: AsyncExitStack) -> 
             raise
         advertised = [function.name for function in tool.functions]
         tool.allowed_tools = select_tools(server, advertised)
+        log_tool_fingerprints(server.name, [f for f in tool.functions if f.name in tool.allowed_tools])
         logger.info(
             "MCP %s: exposed %s; hidden %s; approval required %s (%.1fs)",
             server.name,

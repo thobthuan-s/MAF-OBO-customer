@@ -485,6 +485,40 @@ self-reported too.
 
 The agent-side marker texts match `POLICY_BLOCK_MARKERS` in `tools/mcp_servers.py`. Change both together.
 
+### 10. MCP tool drift detection (OWASP MCP03, detection only)
+
+Each time MAF-OBO connects to an MCP server, it logs one line per exposed tool:
+
+```text
+mcp_tool_fingerprint server=<server> tool=<remote name> sha256=<hash of name + description + inputSchema>
+```
+
+Nothing is blocked. A tool whose hash changes between turns, whether through a rug pull or a poisoned description or schema, shows up here:
+
+```kusto
+ContainerAppConsoleLogs_CL
+| where ContainerAppName_s == "maf-obo" and TimeGenerated > ago(1d)
+| where Log_s has "mcp_tool_fingerprint"
+| extend ServerName = extract(@"server=(\S+)", 1, Log_s), ToolName = extract(@"tool=(\S+)", 1, Log_s), SchemaHash = extract(@"sha256=(\w+)", 1, Log_s)
+| where isnotempty(ServerName) and isnotempty(SchemaHash)
+| summarize DistinctHashes = dcount(SchemaHash), Hashes = make_set(SchemaHash, 10), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by ServerName, ToolName
+| where DistinctHashes > 1
+```
+
+Drift detection cannot catch a tool that is already poisoned the first time it is seen.
+
+When a replica sees a tool's hash change, it also logs one `WARNING` line with what changed, so a drift stands out in the
+live log stream:
+
+```text
+mcp_tool_drift server=aigw_drift tool=drift_get_weather old=<sha256> new=<sha256> changes=required ['city'] -> ['city', 'units']; parameters added ['units']
+```
+
+The previous definition is kept in memory per replica, so a restart or a new replica starts a new baseline; the query
+above covers every replica.
+
+Extra AI Gateway tool servers can be added for tests with `AI_GATEWAY_EXTRA_MCP_SERVERS=name=<url>|tool1,tool2;...`.
+
 ## Validated so far (5 Dec 2026, local, no tenant changes)
 
 | Check | Result |
