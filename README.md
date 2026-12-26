@@ -565,4 +565,4 @@ curl -s localhost:8080/eval/invoke -H 'content-type: application/json' -d '{"mes
 | `agent-prompt.txt` | Instructions (change behaviour here, not in code) |
 | `appManifest/manifest.template.json` | Teams custom engine agent manifest |
 | `azure.yaml`, `infra/`, `scripts/` | Reusable deployment (`azd up`): Bicep for the Azure side, preprovision script for Entra and Agent 365, postdeploy Teams package |
-| `docs/TEST-MODES.md`, `test-servers/drift-test/` | Security test runbook and the MCP server used for the MCP03 rug-pull test (not part of the agent image) |
+| `docs/TEST-MODES.md`, `scripts/Set-MafOboTestMode.ps1`, `test-servers/drift-test/` | Security test runbook, the tool-poisoning mode switch (gateway / direct / off) and the MCP server for the MCP03 rug-pull test (not part of the agent image) |
