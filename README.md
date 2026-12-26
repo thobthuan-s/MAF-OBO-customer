@@ -55,6 +55,8 @@ sequenceDiagram
 Graph and Work IQ use the signed-in user's permissions. Azure AI Gateway checks the Tools User role and ARM
 applies the user's Azure RBAC. Public RSS feeds need no sign-in. Agent 365 receives telemetry separately.
 See [Purview flow](docs/PURVIEW-FLOW.md) for what happens when a policy blocks content.
+To make sure the agent can reach MCP servers only through the approved gateways, see [Egress control](docs/EGRESS-CONTROL.md)
+(Azure Firewall in front of a VNet-injected environment, with Azure Policy; a proof of concept).
 
 ## Deploy to another tenant (azd)
 
