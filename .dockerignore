@@ -12,3 +12,4 @@ appManifest/
 infra/
 scripts/
 azure.yaml
+test-servers/

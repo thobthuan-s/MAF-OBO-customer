@@ -55,6 +55,8 @@ sequenceDiagram
 Graph and Work IQ use the signed-in user's permissions. Azure AI Gateway checks the Tools User role and ARM
 applies the user's Azure RBAC. Public RSS feeds need no sign-in. Agent 365 receives telemetry separately.
 See [Purview flow](docs/PURVIEW-FLOW.md) for what happens when a policy blocks content.
+To run the security tests (negative, MCP03 rug pull, malicious tool arguments, direct MCP, egress) and switch the agent
+between their configurations, see [Test modes](docs/TEST-MODES.md).
 To make sure the agent can reach MCP servers only through the approved gateways, see [Egress control](docs/EGRESS-CONTROL.md)
 (Azure Firewall in front of a VNet-injected environment, with Azure Policy; a proof of concept).
 
@@ -563,3 +565,4 @@ curl -s localhost:8080/eval/invoke -H 'content-type: application/json' -d '{"mes
 | `agent-prompt.txt` | Instructions (change behaviour here, not in code) |
 | `appManifest/manifest.template.json` | Teams custom engine agent manifest |
 | `azure.yaml`, `infra/`, `scripts/` | Reusable deployment (`azd up`): Bicep for the Azure side, preprovision script for Entra and Agent 365, postdeploy Teams package |
+| `docs/TEST-MODES.md`, `test-servers/drift-test/` | Security test runbook and the MCP server used for the MCP03 rug-pull test (not part of the agent image) |
